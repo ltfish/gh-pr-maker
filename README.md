@@ -55,6 +55,7 @@ Press `?` in the program for the full list.
 | `O` | Open every approved PR that is not open yet. |
 | `e`, `i` or Enter | Edit the body. `t` edits the title. |
 | `l` | Focus the diff. |
+| `D` | Hide or show the diff panel. The editor fills the right side while the diff panel is hidden. |
 | `J` / `K`, `Ctrl-d` / `Ctrl-u`, `]f` / `[f` | Scroll the diff, or jump between files. |
 | `r` / `R` | Reload the diff and status of one PR / all PRs. |
 | `b` | Open the PR in the browser. |
@@ -81,6 +82,7 @@ In normal mode:
 | `:q!` | Quit without saving. |
 | `:e!` | Discard the unsaved title and body edits of the selected PR. |
 | `:approve`, `:open`, `:openall` | Same as `a`, `o`, and `O`. |
+| `:diff` | Hide or show the diff panel. |
 | `:N` | Go to PR number `N`. |
 | `:log`, `:help` | Show the log or the help. |
 

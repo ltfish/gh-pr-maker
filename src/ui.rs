@@ -14,15 +14,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let [main, bar] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(32), Constraint::Percentage(68)]).areas(main);
-    let [diff_area, editor_area] =
-        Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(right);
+    let [diff_area, editor_area] = if app.show_diff {
+        Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(right)
+    } else {
+        [Rect::default(), right]
+    };
 
     draw_list(f, app, left);
     if app.entries.is_empty() {
         let p = Paragraph::new("The file has no PR records.").block(pane("Diff", false));
         f.render_widget(p, right);
     } else {
-        draw_diff(f, app, diff_area);
+        if app.show_diff {
+            draw_diff(f, app, diff_area);
+        }
         draw_editor(f, app, editor_area);
     }
     draw_bar(f, app, bar);
@@ -257,9 +262,9 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
     }
     let hints = match app.focus {
         Focus::List => {
-            "j/k move · a approve · o open · O open all · e edit · r refresh · b browser · w save · L log · ? help · q quit"
+            "j/k move · a approve · o open · O open all · e edit · D diff · r refresh · b browser · w save · L log · ? help · q quit"
         }
-        Focus::Diff => "j/k scroll · ^d/^u half page · ]f/[f file · h back · ? help",
+        Focus::Diff => "j/k scroll · ^d/^u half page · ]f/[f file · D hide · h back · ? help",
         Focus::Title | Focus::Body => {
             "vim keys · :w save · :q back · Esc (normal) back · ^w h/j/k move · Tab next"
         }
@@ -271,6 +276,9 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.is_dirty() {
         spans.push(Span::styled("[+] ", Style::new().fg(Color::Yellow)));
+    }
+    if !app.show_diff {
+        spans.push(Span::styled("[diff hidden] ", Style::new().fg(Color::DarkGray)));
     }
     match &app.message {
         Some((msg, is_err)) => {
@@ -307,6 +315,7 @@ List
   O               open every approved PR that is not open yet
   e, i or Enter   edit the body; t edits the title
   l               focus the diff
+  D               hide or show the diff panel
   J/K, ^d/^u      scroll the diff; ]f/[f jump between files
   r / R           reload the diff and PR status of one / all PRs
   b               open the PR in the browser
@@ -318,6 +327,7 @@ Diff
   j/k, ^d/^u, ^f/^b, g/G   scroll
   ]f/[f or n/p             next/previous file
   h, q or Esc              back to the list
+  D                        hide the diff panel
 
 Editor (vim keys from edtui)
   i a o O A I     insert; Esc returns to normal mode
@@ -329,7 +339,8 @@ Editor (vim keys from edtui)
 
 Commands (type : anywhere)
   :w  :wq  :x  :q  :q!  :e! (revert this PR's edits)
-  :approve  :open  :openall  :log  :<n> (go to PR n)";
+  :approve  :open  :openall  :log  :<n> (go to PR n)
+  :diff (hide or show the diff panel)";
 
 fn draw_popup(f: &mut Frame, app: &mut App) {
     let Some(popup) = &app.popup else { return };

@@ -188,3 +188,42 @@ fn dry_run_does_not_record_a_pr() {
     assert!(app.record(0).pr.is_none());
     assert!(!fx.remote_has_fix());
 }
+
+#[test]
+fn toggle_diff_panel() {
+    let fx = Fixture::new();
+    let mut app = start(&fx);
+
+    // hiding the diff panel moves the focus from the diff to the list
+    keys(&mut app, "lD");
+    assert!(!app.show_diff);
+    assert_eq!(app.focus, Focus::List);
+    let screen = render(&mut app);
+    assert!(!screen.contains("Diff · o/r"), "{screen}");
+    assert!(!screen.contains("+new"), "{screen}");
+    assert!(screen.contains("[diff hidden]"), "{screen}");
+    assert!(screen.contains("Body line 1"), "{screen}");
+
+    // the Tab order and the diff keys skip the hidden diff panel
+    keys(&mut app, "l");
+    assert_eq!(app.focus, Focus::List);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus, Focus::Title);
+    ctrl(&mut app, 'w');
+    keys(&mut app, "k");
+    assert_eq!(app.focus, Focus::Title);
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.focus, Focus::List);
+    keys(&mut app, "J");
+    assert_eq!(app.entries[0].diff_scroll, 0);
+
+    // :diff works from the editor and shows the diff panel again
+    keys(&mut app, "e:diff\n");
+    assert!(app.show_diff);
+    assert_eq!(app.focus, Focus::Body);
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.focus, Focus::Diff);
+    let screen = render(&mut app);
+    assert!(screen.contains("Diff · o/r") && screen.contains("+new"), "{screen}");
+}

@@ -96,6 +96,7 @@ pub struct App {
     pub quit: bool,
     /// The height of the diff text area in the last frame.
     pub diff_height: usize,
+    pub show_diff: bool,
     editor_events: EditorEventHandler,
     /// One clipboard shared by every editor.
     clipboard: Clipboard,
@@ -157,6 +158,7 @@ impl App {
             log: Vec::new(),
             quit: false,
             diff_height: 20,
+            show_diff: true,
             editor_events: EditorEventHandler::default(),
             clipboard,
             pending_ctrl_w: false,
@@ -546,12 +548,27 @@ impl App {
             "open" => self.request_open_selected(),
             "openall" => self.request_open_all(),
             "log" => self.popup = Some(Popup::Log { scroll: usize::MAX }),
+            "diff" => self.toggle_diff(),
             "help" | "h" => self.popup = Some(Popup::Help { scroll: 0 }),
             _ => match cmd.parse::<usize>() {
                 Ok(n) if n >= 1 && n <= self.entries.len() => self.select(n - 1),
                 _ => self.error(format!("unknown command :{cmd}")),
             },
         }
+    }
+
+    /// The pane after or before `focus` in the Tab order. The order skips the diff when it is hidden.
+    fn cycle(&self, focus: Focus, forward: bool) -> Focus {
+        let f = if forward { focus.next() } else { focus.prev() };
+        if f == Focus::Diff && !self.show_diff { if forward { f.next() } else { f.prev() } } else { f }
+    }
+
+    fn toggle_diff(&mut self) {
+        self.show_diff = !self.show_diff;
+        if !self.show_diff && self.focus == Focus::Diff {
+            self.focus = Focus::List;
+        }
+        self.info(if self.show_diff { "diff shown" } else { "diff hidden" });
     }
 
     fn request_quit(&mut self) {
@@ -580,9 +597,10 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => self.select(n - 1),
             KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('e') => self.focus = Focus::Body,
             KeyCode::Char('t') => self.focus = Focus::Title,
-            KeyCode::Char('l') | KeyCode::Right => self.focus = Focus::Diff,
-            KeyCode::Tab => self.focus = self.focus.next(),
-            KeyCode::BackTab => self.focus = self.focus.prev(),
+            KeyCode::Char('l') | KeyCode::Right if self.show_diff => self.focus = Focus::Diff,
+            KeyCode::Char('D') => self.toggle_diff(),
+            KeyCode::Tab => self.focus = self.cycle(self.focus, true),
+            KeyCode::BackTab => self.focus = self.cycle(self.focus, false),
             KeyCode::Char('a') | KeyCode::Char(' ') => self.toggle_approved(),
             KeyCode::Char('o') => self.request_open_selected(),
             KeyCode::Char('O') => self.request_open_all(),
@@ -622,6 +640,9 @@ impl App {
     fn on_diff_nav_key(&mut self, key: KeyEvent, from_list: bool) -> bool {
         let half = (self.diff_height / 2).max(1);
         let page = self.diff_height.max(1);
+        if !self.show_diff {
+            return false;
+        }
         let Some(e) = self.entries.get_mut(self.selected) else { return false };
         let DiffSlot::Ready(_, view) = &e.diff else {
             return !from_list && matches!(key.code, KeyCode::Char('j' | 'k' | 'g' | 'G' | ']' | '['));
@@ -678,8 +699,9 @@ impl App {
                 self.focus = Focus::List
             }
             KeyCode::Enter | KeyCode::Char('i') => self.focus = Focus::Body,
-            KeyCode::Tab => self.focus = self.focus.next(),
-            KeyCode::BackTab => self.focus = self.focus.prev(),
+            KeyCode::Char('D') => self.toggle_diff(),
+            KeyCode::Tab => self.focus = self.cycle(self.focus, true),
+            KeyCode::BackTab => self.focus = self.cycle(self.focus, false),
             KeyCode::Char(':') => self.cmdline = Some(String::new()),
             KeyCode::Char('?') => self.popup = Some(Popup::Help { scroll: 0 }),
             KeyCode::Char('L') => self.popup = Some(Popup::Log { scroll: usize::MAX }),
@@ -703,10 +725,10 @@ impl App {
             if std::mem::take(&mut self.pending_ctrl_w) {
                 self.focus = match (focus, key.code) {
                     (_, KeyCode::Char('h')) => Focus::List,
-                    (Focus::Title, KeyCode::Char('k')) => Focus::Diff,
+                    (Focus::Title, KeyCode::Char('k')) if self.show_diff => Focus::Diff,
                     (Focus::Title, KeyCode::Char('j')) => Focus::Body,
                     (Focus::Body, KeyCode::Char('k')) => Focus::Title,
-                    (_, KeyCode::Char('w')) => focus.next(),
+                    (_, KeyCode::Char('w')) => self.cycle(focus, true),
                     _ => focus,
                 };
                 return;
@@ -725,11 +747,11 @@ impl App {
                     return;
                 }
                 KeyCode::Tab => {
-                    self.focus = focus.next();
+                    self.focus = self.cycle(focus, true);
                     return;
                 }
                 KeyCode::BackTab => {
-                    self.focus = focus.prev();
+                    self.focus = self.cycle(focus, false);
                     return;
                 }
                 KeyCode::Enter if focus == Focus::Title => {
