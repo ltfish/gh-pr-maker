@@ -1,0 +1,394 @@
+//! Rendering.
+
+use edtui::{EditorMode, EditorState, EditorTheme, EditorView};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
+
+use crate::app::{App, DiffSlot, Focus, Popup};
+use crate::gh::PrView;
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let [main, bar] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(32), Constraint::Percentage(68)]).areas(main);
+    let [diff_area, editor_area] =
+        Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(right);
+
+    draw_list(f, app, left);
+    if app.entries.is_empty() {
+        let p = Paragraph::new("The file has no PR records.").block(pane("Diff", false));
+        f.render_widget(p, right);
+    } else {
+        draw_diff(f, app, diff_area);
+        draw_editor(f, app, editor_area);
+    }
+    draw_bar(f, app, bar);
+    draw_popup(f, app);
+}
+
+fn pane(title: &str, focused: bool) -> Block<'_> {
+    let block = Block::bordered().title(format!(" {title} "));
+    if focused {
+        block.border_type(BorderType::Thick).border_style(Style::new().fg(Color::Cyan))
+    } else {
+        block.border_style(Style::new().fg(Color::DarkGray))
+    }
+}
+
+fn state_style(state: &str, draft: bool) -> Style {
+    match state {
+        "OPEN" if draft => Style::new().fg(Color::Gray),
+        "OPEN" => Style::new().fg(Color::Green),
+        "MERGED" => Style::new().fg(Color::Magenta),
+        "CLOSED" => Style::new().fg(Color::Red),
+        _ => Style::new(),
+    }
+}
+
+/// A short summary of a PR, such as `#12 OPEN ✓3 ✗1`.
+fn status_spans(view: &PrView) -> Vec<Span<'static>> {
+    let state = if view.is_draft && view.state == "OPEN" { "DRAFT" } else { view.state.as_str() };
+    let mut spans =
+        vec![Span::styled(format!("#{} {state}", view.number), state_style(&view.state, view.is_draft))];
+    let c = view.checks();
+    if c.failed > 0 {
+        spans.push(Span::styled(format!(" ✗{}", c.failed), Style::new().fg(Color::Red)));
+    }
+    if c.pending > 0 {
+        spans.push(Span::styled(format!(" ●{}", c.pending), Style::new().fg(Color::Yellow)));
+    }
+    if c.passed > 0 && c.failed == 0 && c.pending == 0 {
+        spans.push(Span::styled(" ✓", Style::new().fg(Color::Green)));
+    }
+    match view.review_decision.as_deref() {
+        Some("APPROVED") => spans.push(Span::styled(" approved", Style::new().fg(Color::Green))),
+        Some("CHANGES_REQUESTED") => spans.push(Span::styled(" changes", Style::new().fg(Color::Red))),
+        _ => {}
+    }
+    spans
+}
+
+fn draw_list(f: &mut Frame, app: &App, area: Rect) {
+    let width = area.width.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = (0..app.entries.len())
+        .map(|idx| {
+            let rec = app.record(idx);
+            let e = &app.entries[idx];
+            let mark = if rec.approved {
+                Span::styled("✓ ", Style::new().fg(Color::Green).bold())
+            } else {
+                Span::styled("· ", Style::new().fg(Color::DarkGray))
+            };
+            let edited = if app.is_edited(idx) { "*" } else { "" };
+            let title = format!("{edited}{}", crate::app::editor_text(&e.title));
+            let line1 = Line::from(vec![mark, Span::raw(truncate(&title, width.saturating_sub(2)))]);
+
+            let mut line2 = vec![Span::raw("  ")];
+            if e.opening {
+                line2.push(Span::styled("opening… ", Style::new().fg(Color::Yellow)));
+            }
+            match (&rec.pr, &e.status, &e.existing) {
+                (Some(_), Some(view), _) => line2.extend(status_spans(view)),
+                (Some(pr), None, _) => {
+                    line2.push(Span::styled(format!("#{}", pr.number), Style::new().fg(Color::Green)))
+                }
+                (None, _, Some(ex)) => line2.push(Span::styled(
+                    format!("#{} exists ({})", ex.number, ex.state.to_lowercase()),
+                    Style::new().fg(Color::Yellow),
+                )),
+                (None, _, None) => line2.push(Span::styled("not opened", Style::new().fg(Color::DarkGray))),
+            }
+            let dir = rec.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            line2.push(Span::styled(
+                truncate(&format!("  {dir}:{}", rec.branch), width),
+                Style::new().fg(Color::DarkGray),
+            ));
+            ListItem::new(vec![line1, Line::from(line2)])
+        })
+        .collect();
+    let approved = app.file.prs.iter().filter(|r| r.approved).count();
+    let opened = app.file.prs.iter().filter(|r| r.pr.is_some()).count();
+    let title =
+        format!("PRs {}/{} · approved {approved} · opened {opened}", app.selected + 1, app.entries.len());
+    let list = List::new(items)
+        .block(pane(&title, app.focus == Focus::List))
+        .highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD));
+    let mut state = ListState::default().with_selected((!app.entries.is_empty()).then_some(app.selected));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn truncate(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
+    let idx = app.selected;
+    let rec = app.record(idx).clone();
+    let focused = app.focus == Focus::Diff;
+    let e = &app.entries[idx];
+
+    let mut head: Vec<Line> = Vec::new();
+    let title = match &e.diff {
+        DiffSlot::Ready(info, _) => {
+            let r = &info.resolved;
+            format!("Diff · {} · {} ← {}", r.repo, r.base, r.head)
+        }
+        _ => format!("Diff · {}", rec.branch),
+    };
+    if let Some(view) = &e.status {
+        let mut spans = vec![Span::raw("PR ")];
+        spans.extend(status_spans(view));
+        let c = view.checks();
+        if c.total() > 0 {
+            spans.push(Span::raw(format!(
+                " · checks {} passed, {} failed, {} pending",
+                c.passed, c.failed, c.pending
+            )));
+        }
+        if let Some(m) = view.mergeable.as_deref().filter(|m| !m.is_empty()) {
+            spans.push(Span::raw(format!(" · {}", m.to_lowercase())));
+        }
+        if let Some(d) = view.review_decision.as_deref().filter(|d| !d.is_empty()) {
+            spans.push(Span::raw(format!(" · {}", d.to_lowercase().replace('_', " "))));
+        }
+        head.push(Line::from(spans));
+        head.push(Line::styled(view.url.clone(), Style::new().fg(Color::Blue).underlined()));
+    } else if let Some(pr) = &rec.pr {
+        head.push(Line::styled(format!("PR #{} {}", pr.number, pr.url), Style::new().fg(Color::Green)));
+    }
+    if let Some(err) = e.status_err.as_ref().or(e.existing_err.as_ref()) {
+        head.push(Line::styled(format!("GitHub: {err}"), Style::new().fg(Color::Red)));
+    }
+
+    let block = pane(&title, focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let head_h = (head.len() as u16).min(inner.height.saturating_sub(1));
+    let [head_area, body_area] =
+        Layout::vertical([Constraint::Length(head_h), Constraint::Min(0)]).areas(inner);
+    f.render_widget(Paragraph::new(head).wrap(Wrap { trim: false }), head_area);
+    app.diff_height = body_area.height as usize;
+
+    let e = &app.entries[idx];
+    match &e.diff {
+        DiffSlot::Loading => f.render_widget(Paragraph::new("loading…").dark_gray(), body_area),
+        DiffSlot::Failed(err) => f.render_widget(
+            Paragraph::new(err.as_str()).style(Style::new().fg(Color::Red)).wrap(Wrap { trim: false }),
+            body_area,
+        ),
+        DiffSlot::Ready(_, view) => {
+            let start = e.diff_scroll;
+            let lines = view.styled(start..start + body_area.height as usize);
+            f.render_widget(Paragraph::new(lines), body_area);
+            if view.lines.len() > body_area.height as usize {
+                let pos = format!(" {}/{} ", start + 1, view.lines.len());
+                let w = pos.len() as u16;
+                if area.width > w + 2 {
+                    let r = Rect::new(area.x + area.width - w - 1, area.y + area.height - 1, w, 1);
+                    f.render_widget(Span::styled(pos, Style::new().fg(Color::DarkGray)), r);
+                }
+            }
+        }
+    }
+}
+
+fn mode_label(mode: EditorMode) -> Span<'static> {
+    let (text, color) = match mode {
+        EditorMode::Normal => ("NORMAL", Color::Blue),
+        EditorMode::Insert => ("INSERT", Color::Green),
+        EditorMode::Visual => ("VISUAL", Color::Magenta),
+        EditorMode::Search => ("SEARCH", Color::Yellow),
+    };
+    Span::styled(format!(" {text} "), Style::new().fg(Color::Black).bg(color).bold())
+}
+
+fn editor_view<'a>(
+    state: &'a mut EditorState,
+    block: Block<'a>,
+    focused: bool,
+    wrap: bool,
+) -> EditorView<'a, 'a> {
+    let mut theme = EditorTheme::default()
+        .base(Style::new())
+        .block(block)
+        .selection_style(Style::new().bg(Color::Rgb(70, 70, 110)))
+        .cursor_style(Style::new().add_modifier(Modifier::REVERSED))
+        .hide_status_line();
+    if !focused {
+        theme = theme.hide_cursor();
+    }
+    EditorView::new(state).theme(theme).wrap(wrap)
+}
+
+fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
+    let idx = app.selected;
+    let focus = app.focus;
+    let [title_area, body_area] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
+    let e = &mut app.entries[idx];
+
+    let title_focused = focus == Focus::Title;
+    let mut title_block = pane("Title", title_focused);
+    if title_focused {
+        title_block = title_block.title(Line::from(mode_label(e.title.mode)).right_aligned());
+    }
+    f.render_widget(editor_view(&mut e.title, title_block, title_focused, false), title_area);
+
+    let body_focused = focus == Focus::Body;
+    let mut body_block = pane("Body", body_focused);
+    if body_focused {
+        body_block = body_block.title(Line::from(mode_label(e.body.mode)).right_aligned());
+    }
+    f.render_widget(editor_view(&mut e.body, body_block, body_focused, true), body_area);
+}
+
+fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
+    if let Some(cmd) = &app.cmdline {
+        f.render_widget(Paragraph::new(format!(":{cmd}")), area);
+        f.set_cursor_position((area.x + 1 + cmd.chars().count() as u16, area.y));
+        return;
+    }
+    let hints = match app.focus {
+        Focus::List => {
+            "j/k move · a approve · o open · O open all · e edit · r refresh · b browser · w save · L log · ? help · q quit"
+        }
+        Focus::Diff => "j/k scroll · ^d/^u half page · ]f/[f file · h back · ? help",
+        Focus::Title | Focus::Body => {
+            "vim keys · :w save · :q back · Esc (normal) back · ^w h/j/k move · Tab next"
+        }
+    };
+    let mut spans = Vec::new();
+    if app.tools.dry_run {
+        spans.push(Span::styled(" DRY RUN ", Style::new().fg(Color::Black).bg(Color::Yellow)));
+        spans.push(Span::raw(" "));
+    }
+    if app.is_dirty() {
+        spans.push(Span::styled("[+] ", Style::new().fg(Color::Yellow)));
+    }
+    match &app.message {
+        Some((msg, is_err)) => {
+            let style = if *is_err { Style::new().fg(Color::Red) } else { Style::new() };
+            spans.push(Span::styled(msg.clone(), style));
+            spans.push(Span::styled(format!("  ·  {hints}"), Style::new().fg(Color::DarkGray)));
+        }
+        None => spans.push(Span::styled(hints, Style::new().fg(Color::DarkGray))),
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn centered(area: Rect, w_pct: u16, h_pct: u16) -> Rect {
+    let [_, mid, _] = Layout::vertical([
+        Constraint::Percentage((100 - h_pct) / 2),
+        Constraint::Percentage(h_pct),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let [_, c, _] = Layout::horizontal([
+        Constraint::Percentage((100 - w_pct) / 2),
+        Constraint::Percentage(w_pct),
+        Constraint::Fill(1),
+    ])
+    .areas(mid);
+    c
+}
+
+pub const HELP: &str = "\
+List
+  j/k, g/G        move the selection
+  a or Space      approve or unapprove the PR
+  o               open the selected approved PR (push, then gh pr create)
+  O               open every approved PR that is not open yet
+  e, i or Enter   edit the body; t edits the title
+  l               focus the diff
+  J/K, ^d/^u      scroll the diff; ]f/[f jump between files
+  r / R           reload the diff and PR status of one / all PRs
+  b               open the PR in the browser
+  w or ^s         save the JSON file
+  L               show the log
+  q               quit
+
+Diff
+  j/k, ^d/^u, ^f/^b, g/G   scroll
+  ]f/[f or n/p             next/previous file
+  h, q or Esc              back to the list
+
+Editor (vim keys from edtui)
+  i a o O A I     insert; Esc returns to normal mode
+  v               visual mode; / searches
+  hjkl w b e 0 $ gg G, dd yy p P x u ^r ciw di( . ...
+  Esc in normal mode, or :q, returns to the list
+  ^w h/j/k        move to the list, body, title or diff
+  Tab / S-Tab     cycle the panes
+
+Commands (type : anywhere)
+  :w  :wq  :x  :q  :q!  :e! (revert this PR's edits)
+  :approve  :open  :openall  :log  :<n> (go to PR n)";
+
+fn draw_popup(f: &mut Frame, app: &mut App) {
+    let Some(popup) = &app.popup else { return };
+    let area = f.area();
+    match popup {
+        Popup::ConfirmOpen(indices) => {
+            let mut lines = vec![Line::from(format!("Open {} PR(s)?", indices.len())).bold(), Line::raw("")];
+            for &idx in indices {
+                let rec = app.record(idx);
+                let e = &app.entries[idx];
+                let target = match &e.diff {
+                    DiffSlot::Ready(info, _) => {
+                        let r = &info.resolved;
+                        format!(
+                            "push {} to {}, then open {} ← {} on {}",
+                            rec.branch, r.push_remote, r.base, r.head, r.repo
+                        )
+                    }
+                    _ => format!("push {} to {}", rec.branch, rec.push_remote()),
+                };
+                lines.push(Line::from(format!("• {}", crate::app::editor_text(&e.title))));
+                lines.push(Line::styled(format!("  {target}"), Style::new().fg(Color::DarkGray)));
+            }
+            lines.push(Line::raw(""));
+            if app.tools.dry_run {
+                lines
+                    .push(Line::styled("Dry run: commands are only logged.", Style::new().fg(Color::Yellow)));
+            }
+            lines.push(Line::from("y to confirm, any other key to cancel"));
+            let r = centered(area, 70, 50);
+            f.render_widget(Clear, r);
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(pane("Confirm", true)), r);
+        }
+        Popup::Quit => {
+            let r = centered(area, 50, 20);
+            f.render_widget(Clear, r);
+            let text =
+                "You have unsaved changes.\n\ns: save and quit · d: discard and quit · any other key: cancel";
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(pane("Quit", true)), r);
+        }
+        Popup::Log { scroll } => {
+            let s = scroll_popup(f, "Log (j/k scroll, Esc close)", &app.log.join("\n"), *scroll);
+            app.popup = Some(Popup::Log { scroll: s });
+        }
+        Popup::Help { scroll } => {
+            let s = scroll_popup(f, "Help (j/k scroll, Esc close)", HELP, *scroll);
+            app.popup = Some(Popup::Help { scroll: s });
+        }
+    }
+}
+
+/// Draw a scrollable text popup and return the scroll offset clamped to the text.
+fn scroll_popup(f: &mut Frame, title: &str, text: &str, scroll: usize) -> usize {
+    let r = centered(f.area(), 80, 80);
+    f.render_widget(Clear, r);
+    let block = pane(title, true);
+    let inner_h = block.inner(r).height as usize;
+    let total = text.lines().count();
+    let scroll = scroll.min(total.saturating_sub(inner_h));
+    f.render_widget(Paragraph::new(text.to_string()).block(block).scroll((scroll as u16, 0)), r);
+    scroll
+}

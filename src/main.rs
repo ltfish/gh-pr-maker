@@ -1,19 +1,25 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+use gh_pr_maker::app::App;
 use gh_pr_maker::cmd::Tools;
 use gh_pr_maker::ops;
 use gh_pr_maker::schema::PrFile;
 
 /// Review, edit, and open a batch of GitHub pull requests described in a JSON file.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    /// The JSON file of PRs. See SCHEMA.md.
+    file: Option<PathBuf>,
+    /// Log the push and `gh pr create` commands instead of running them.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -71,8 +77,18 @@ fn validate(path: &Path) -> Result<bool> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Validate { file } => validate(&file),
+    let result = match (cli.command, cli.file) {
+        (Some(Command::Validate { file }), _) => validate(&file),
+        (None, Some(path)) => load(&path)
+            .and_then(|file| {
+                let path = std::fs::canonicalize(&path).with_context(|| path.display().to_string())?;
+                gh_pr_maker::tui::run(App::new(path, file, tools(cli.dry_run)))
+            })
+            .map(|()| true),
+        (None, None) => {
+            eprintln!("usage: gh-pr-maker [--dry-run] <FILE>  or  gh-pr-maker validate <FILE>");
+            return ExitCode::from(2);
+        }
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,

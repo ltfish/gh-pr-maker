@@ -1,0 +1,773 @@
+//! Application state and input handling.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use edtui::clipboard::{Clipboard, InternalClipboard};
+use edtui::{EditorEventHandler, EditorMode, EditorState, Lines};
+
+use crate::cmd::Tools;
+use crate::diff::DiffView;
+use crate::gh::{ListedPr, PrView};
+use crate::ops::{DiffInfo, OpenOutcome};
+use crate::schema::{PrFile, PrRecord};
+use crate::worker::{Job, Msg, Pool};
+
+pub const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const WORKER_THREADS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    List,
+    Diff,
+    Title,
+    Body,
+}
+
+impl Focus {
+    fn next(self) -> Focus {
+        match self {
+            Focus::List => Focus::Diff,
+            Focus::Diff => Focus::Title,
+            Focus::Title => Focus::Body,
+            Focus::Body => Focus::List,
+        }
+    }
+
+    fn prev(self) -> Focus {
+        match self {
+            Focus::List => Focus::Body,
+            Focus::Diff => Focus::List,
+            Focus::Title => Focus::Diff,
+            Focus::Body => Focus::Title,
+        }
+    }
+
+    pub fn is_editor(self) -> bool {
+        matches!(self, Focus::Title | Focus::Body)
+    }
+}
+
+pub enum DiffSlot {
+    Loading,
+    Ready(Box<DiffInfo>, DiffView),
+    Failed(String),
+}
+
+/// The UI state of one PR record.
+pub struct Entry {
+    pub title: EditorState,
+    pub body: EditorState,
+    pub diff: DiffSlot,
+    pub diff_scroll: usize,
+    pub status: Option<PrView>,
+    pub status_err: Option<String>,
+    pub status_loading: bool,
+    /// A PR on GitHub with the same head that the record does not link to yet.
+    pub existing: Option<ListedPr>,
+    pub existing_err: Option<String>,
+    pub opening: bool,
+}
+
+pub enum Popup {
+    ConfirmOpen(Vec<usize>),
+    Quit,
+    Log { scroll: usize },
+    Help { scroll: usize },
+}
+
+pub struct App {
+    pub path: PathBuf,
+    pub file: PrFile,
+    /// The file as last loaded or saved.
+    saved: PrFile,
+    pub tools: Tools,
+    pub entries: Vec<Entry>,
+    pub selected: usize,
+    pub focus: Focus,
+    pub popup: Option<Popup>,
+    /// The text after `:` while the user types a command.
+    pub cmdline: Option<String>,
+    pub message: Option<(String, bool)>,
+    pub log: Vec<String>,
+    pub quit: bool,
+    /// The height of the diff text area in the last frame.
+    pub diff_height: usize,
+    editor_events: EditorEventHandler,
+    /// One clipboard shared by every editor.
+    clipboard: Clipboard,
+    pending_ctrl_w: bool,
+    pending_bracket: Option<char>,
+    open_queue: VecDeque<usize>,
+    opening: bool,
+    pool: Pool,
+    rx: Receiver<Msg>,
+    last_refresh: Instant,
+}
+
+fn new_editor(text: &str, single_line: bool, clipboard: &Clipboard) -> EditorState {
+    let mut state = EditorState::new(Lines::from(text));
+    state.set_single_line(single_line);
+    state.set_clipboard(clipboard.clone());
+    state
+}
+
+pub fn editor_text(state: &EditorState) -> String {
+    state.lines.to_string()
+}
+
+impl App {
+    pub fn new(path: PathBuf, mut file: PrFile, tools: Tools) -> App {
+        for rec in &mut file.prs {
+            rec.body = rec.body.replace("\r\n", "\n");
+        }
+        let (tx, rx) = channel();
+        let pool = Pool::new(tools.clone(), WORKER_THREADS, tx);
+        let clipboard = Clipboard::new(InternalClipboard::default());
+        let entries = file
+            .prs
+            .iter()
+            .map(|rec| Entry {
+                title: new_editor(&rec.title, true, &clipboard),
+                body: new_editor(&rec.body, false, &clipboard),
+                diff: DiffSlot::Loading,
+                diff_scroll: 0,
+                status: None,
+                status_err: None,
+                status_loading: false,
+                existing: None,
+                existing_err: None,
+                opening: false,
+            })
+            .collect();
+        let mut app = App {
+            path,
+            saved: file.clone(),
+            file,
+            tools,
+            entries,
+            selected: 0,
+            focus: Focus::List,
+            popup: None,
+            cmdline: None,
+            message: None,
+            log: Vec::new(),
+            quit: false,
+            diff_height: 20,
+            editor_events: EditorEventHandler::default(),
+            clipboard,
+            pending_ctrl_w: false,
+            pending_bracket: None,
+            open_queue: VecDeque::new(),
+            opening: false,
+            pool,
+            rx,
+            last_refresh: Instant::now(),
+        };
+        if app.tools.dry_run {
+            app.info("dry run: branches are not pushed and PRs are not created");
+        }
+        for idx in 0..app.entries.len() {
+            app.load(idx);
+            app.refresh_status(idx);
+        }
+        app
+    }
+
+    pub fn record(&self, idx: usize) -> &PrRecord {
+        &self.file.prs[idx]
+    }
+
+    fn info(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.log.push(msg.clone());
+        self.message = Some((msg, false));
+    }
+
+    fn error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.log.push(format!("error: {msg}"));
+        self.message = Some((msg, true));
+    }
+
+    fn load(&mut self, idx: usize) {
+        self.entries[idx].diff = DiffSlot::Loading;
+        self.pool.submit(Job::Load { idx, rec: self.file.prs[idx].clone() });
+    }
+
+    /// The URL of the PR of a record, or of an existing PR with the same head.
+    pub fn pr_url(&self, idx: usize) -> Option<&str> {
+        match (&self.file.prs[idx].pr, &self.entries[idx].existing) {
+            (Some(pr), _) => Some(&pr.url),
+            (None, Some(e)) => Some(&e.url),
+            (None, None) => None,
+        }
+    }
+
+    fn refresh_status(&mut self, idx: usize) {
+        let Some(url) = self.pr_url(idx).map(str::to_string) else { return };
+        if self.entries[idx].status_loading {
+            return;
+        }
+        self.entries[idx].status_loading = true;
+        self.pool.submit(Job::Status { idx, url });
+    }
+
+    /// Copy the editor contents into the records.
+    fn sync_editors(&mut self) {
+        for (rec, e) in self.file.prs.iter_mut().zip(&self.entries) {
+            let title = editor_text(&e.title);
+            if rec.title != title {
+                rec.title = title;
+            }
+            let body = editor_text(&e.body);
+            if rec.body != body {
+                rec.body = body;
+            }
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.file.prs.iter().zip(&self.entries).zip(&self.saved.prs).any(|((rec, e), saved)| {
+            rec.approved != saved.approved
+                || editor_text(&e.title) != saved.title
+                || editor_text(&e.body) != saved.body
+        })
+    }
+
+    /// Whether the title or body of a record differs from the saved file.
+    pub fn is_edited(&self, idx: usize) -> bool {
+        let saved = &self.saved.prs[idx];
+        let e = &self.entries[idx];
+        editor_text(&e.title) != saved.title || editor_text(&e.body) != saved.body
+    }
+
+    pub fn save(&mut self) -> bool {
+        self.sync_editors();
+        match self.file.save(&self.path) {
+            Ok(()) => {
+                self.saved = self.file.clone();
+                self.info(format!("saved {}", self.path.display()));
+                true
+            }
+            Err(e) => {
+                self.error(format!("save failed: {e:#}"));
+                false
+            }
+        }
+    }
+
+    /// Discard the unsaved title and body edits of the selected record.
+    fn revert_selected(&mut self) {
+        let idx = self.selected;
+        let saved = &self.saved.prs[idx];
+        let (title, body) = (saved.title.clone(), saved.body.clone());
+        self.entries[idx].title = new_editor(&title, true, &self.clipboard);
+        self.entries[idx].body = new_editor(&body, false, &self.clipboard);
+        self.file.prs[idx].title = title;
+        self.file.prs[idx].body = body;
+        self.info("reverted edits");
+    }
+
+    fn toggle_approved(&mut self) {
+        let idx = self.selected;
+        let rec = &mut self.file.prs[idx];
+        rec.approved = !rec.approved;
+        let msg = if rec.approved { "approved" } else { "unapproved" };
+        self.info(format!("{msg} {}", self.file.prs[idx].key()));
+    }
+
+    fn can_open(&self, idx: usize) -> bool {
+        self.file.prs[idx].pr.is_none() && !self.entries[idx].opening
+    }
+
+    fn request_open_selected(&mut self) {
+        let idx = self.selected;
+        if !self.file.prs[idx].approved {
+            self.error("approve the PR first with `a`");
+        } else if !self.can_open(idx) {
+            self.error("this PR is already open");
+        } else {
+            self.popup = Some(Popup::ConfirmOpen(vec![idx]));
+        }
+    }
+
+    fn request_open_all(&mut self) {
+        let todo: Vec<usize> =
+            (0..self.entries.len()).filter(|&i| self.file.prs[i].approved && self.can_open(i)).collect();
+        if todo.is_empty() {
+            self.error("no approved PRs left to open");
+        } else {
+            self.popup = Some(Popup::ConfirmOpen(todo));
+        }
+    }
+
+    fn start_open(&mut self, indices: Vec<usize>) {
+        // We save the file first so that the saved titles and bodies match the opened PRs
+        if self.is_dirty() && !self.save() {
+            return;
+        }
+        for idx in indices {
+            if self.can_open(idx) {
+                self.entries[idx].opening = true;
+                self.open_queue.push_back(idx);
+            }
+        }
+        self.open_next();
+    }
+
+    /// Open the queued PRs one at a time.
+    fn open_next(&mut self) {
+        if self.opening {
+            return;
+        }
+        let Some(idx) = self.open_queue.pop_front() else { return };
+        self.opening = true;
+        self.sync_editors();
+        let rec = self.file.prs[idx].clone();
+        self.info(format!("opening {} ...", rec.key()));
+        self.pool.submit(Job::Open { idx, title: rec.title.clone(), body: rec.body.clone(), rec });
+    }
+
+    pub fn drain_messages(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.on_msg(msg);
+        }
+    }
+
+    fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Loaded { idx, result } => {
+                let e = &mut self.entries[idx];
+                match result {
+                    Ok(loaded) => {
+                        let commits = &loaded.diff.commits;
+                        let mut header = vec![format!("{} commit(s):", commits.len())];
+                        header.extend(commits.iter().map(|c| format!("  {c}")));
+                        header.push(String::new());
+                        let view = DiffView::new(header, &loaded.diff.diff);
+                        e.diff_scroll = e.diff_scroll.min(view.lines.len().saturating_sub(1));
+                        e.diff = DiffSlot::Ready(Box::new(loaded.diff), view);
+                        e.existing_err = loaded.existing_err;
+                        let had_existing = e.existing.is_some();
+                        e.existing = loaded.existing;
+                        if !had_existing && e.existing.is_some() {
+                            self.refresh_status(idx);
+                        }
+                    }
+                    Err(err) => e.diff = DiffSlot::Failed(err),
+                }
+            }
+            Msg::Status { idx, result } => {
+                let e = &mut self.entries[idx];
+                e.status_loading = false;
+                match result {
+                    Ok(view) => {
+                        e.status = Some(view);
+                        e.status_err = None;
+                    }
+                    Err(err) => e.status_err = Some(err),
+                }
+            }
+            Msg::OpenLog { idx, line } => {
+                let key = self.file.prs[idx].key();
+                self.log.push(format!("[{key}] {line}"));
+            }
+            Msg::Opened { idx, result } => {
+                self.opening = false;
+                self.entries[idx].opening = false;
+                let key = self.file.prs[idx].key();
+                match result {
+                    Ok(OpenOutcome::Created(pr)) | Ok(OpenOutcome::Linked(pr)) => {
+                        let msg = format!("{key}: PR #{} {}", pr.number, pr.url);
+                        self.file.prs[idx].pr = Some(pr);
+                        self.entries[idx].existing = None;
+                        self.save();
+                        self.info(msg);
+                        self.refresh_status(idx);
+                    }
+                    Ok(OpenOutcome::DryRun) => self.info(format!("{key}: dry run done, see the log (L)")),
+                    Err(err) => self.error(format!("{key}: {err}")),
+                }
+                self.open_next();
+            }
+            Msg::Browsed { result } => {
+                if let Err(err) = result {
+                    self.error(err);
+                }
+            }
+        }
+    }
+
+    /// Periodic work. The main loop calls this between events.
+    pub fn tick(&mut self) {
+        self.drain_messages();
+        if self.last_refresh.elapsed() >= STATUS_REFRESH_INTERVAL {
+            self.last_refresh = Instant::now();
+            for idx in 0..self.entries.len() {
+                self.refresh_status(idx);
+            }
+        }
+    }
+
+    pub fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
+            Event::Paste(text) => {
+                let focus = self.focus;
+                if let Some(e) = self.entries.get_mut(self.selected) {
+                    match focus {
+                        Focus::Title => self.editor_events.on_paste_event(text, &mut e.title),
+                        Focus::Body => self.editor_events.on_paste_event(text, &mut e.body),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn focused_editor(&mut self) -> Option<&mut EditorState> {
+        let e = self.entries.get_mut(self.selected)?;
+        match self.focus {
+            Focus::Title => Some(&mut e.title),
+            Focus::Body => Some(&mut e.body),
+            _ => None,
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if self.popup.is_some() {
+            self.on_popup_key(key);
+            return;
+        }
+        if self.cmdline.is_some() {
+            self.on_cmdline_key(key);
+            return;
+        }
+        if self.entries.is_empty() {
+            if matches!(key.code, KeyCode::Char('q')) || is_ctrl(&key, 'c') {
+                self.quit = true;
+            }
+            return;
+        }
+        let ctrl_s = is_ctrl(&key, 's');
+        if ctrl_s {
+            self.save();
+            return;
+        }
+        match self.focus {
+            Focus::List => self.on_list_key(key),
+            Focus::Diff => self.on_diff_key(key),
+            Focus::Title | Focus::Body => self.on_editor_key(key),
+        }
+    }
+
+    fn on_popup_key(&mut self, key: KeyEvent) {
+        let Some(popup) = self.popup.take() else { return };
+        match popup {
+            Popup::ConfirmOpen(indices) => {
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.start_open(indices);
+                } else {
+                    self.info("cancelled");
+                }
+            }
+            Popup::Quit => match key.code {
+                KeyCode::Char('s') | KeyCode::Char('y') => {
+                    if self.save() {
+                        self.quit = true;
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('n') => self.quit = true,
+                _ => {}
+            },
+            Popup::Log { scroll } | Popup::Help { scroll } => {
+                let is_log = matches!(popup, Popup::Log { .. });
+                let scroll = match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => scroll.saturating_add(1),
+                    KeyCode::Char('k') | KeyCode::Up => scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => scroll.saturating_add(10),
+                    KeyCode::PageUp => scroll.saturating_sub(10),
+                    KeyCode::Char('g') | KeyCode::Home => 0,
+                    KeyCode::Char('G') | KeyCode::End => usize::MAX,
+                    _ => return,
+                };
+                self.popup = Some(if is_log { Popup::Log { scroll } } else { Popup::Help { scroll } });
+            }
+        }
+    }
+
+    fn on_cmdline_key(&mut self, key: KeyEvent) {
+        let Some(line) = self.cmdline.as_mut() else { return };
+        match key.code {
+            KeyCode::Esc => self.cmdline = None,
+            KeyCode::Enter => {
+                let cmd = line.trim().to_string();
+                self.cmdline = None;
+                self.run_command(&cmd);
+            }
+            KeyCode::Backspace => {
+                if line.pop().is_none() {
+                    self.cmdline = None;
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => line.push(c),
+            _ => {}
+        }
+    }
+
+    /// Run an ex-style command typed after `:`.
+    pub fn run_command(&mut self, cmd: &str) {
+        let in_editor = self.focus.is_editor();
+        match cmd {
+            "" => {}
+            "w" => {
+                self.save();
+            }
+            "q" if in_editor => self.focus = Focus::List,
+            "wq" | "x" if in_editor => {
+                if self.save() {
+                    self.focus = Focus::List;
+                }
+            }
+            "q" | "qa" => self.request_quit(),
+            "wq" | "x" | "wqa" | "xa" => {
+                if self.save() {
+                    self.quit = true;
+                }
+            }
+            "q!" | "qa!" => self.quit = true,
+            "e!" => self.revert_selected(),
+            "approve" => self.toggle_approved(),
+            "open" => self.request_open_selected(),
+            "openall" => self.request_open_all(),
+            "log" => self.popup = Some(Popup::Log { scroll: usize::MAX }),
+            "help" | "h" => self.popup = Some(Popup::Help { scroll: 0 }),
+            _ => match cmd.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= self.entries.len() => self.select(n - 1),
+                _ => self.error(format!("unknown command :{cmd}")),
+            },
+        }
+    }
+
+    fn request_quit(&mut self) {
+        if self.is_dirty() {
+            self.popup = Some(Popup::Quit);
+        } else {
+            self.quit = true;
+        }
+    }
+
+    fn select(&mut self, idx: usize) {
+        if idx < self.entries.len() {
+            self.selected = idx;
+        }
+    }
+
+    fn on_list_key(&mut self, key: KeyEvent) {
+        if self.on_diff_nav_key(key, true) {
+            return;
+        }
+        let n = self.entries.len();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.select((self.selected + 1).min(n - 1)),
+            KeyCode::Char('k') | KeyCode::Up => self.select(self.selected.saturating_sub(1)),
+            KeyCode::Char('g') | KeyCode::Home => self.select(0),
+            KeyCode::Char('G') | KeyCode::End => self.select(n - 1),
+            KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('e') => self.focus = Focus::Body,
+            KeyCode::Char('t') => self.focus = Focus::Title,
+            KeyCode::Char('l') | KeyCode::Right => self.focus = Focus::Diff,
+            KeyCode::Tab => self.focus = self.focus.next(),
+            KeyCode::BackTab => self.focus = self.focus.prev(),
+            KeyCode::Char('a') | KeyCode::Char(' ') => self.toggle_approved(),
+            KeyCode::Char('o') => self.request_open_selected(),
+            KeyCode::Char('O') => self.request_open_all(),
+            KeyCode::Char('r') => {
+                self.load(self.selected);
+                self.refresh_status(self.selected);
+                self.info("refreshing");
+            }
+            KeyCode::Char('R') => {
+                for idx in 0..n {
+                    self.load(idx);
+                    self.refresh_status(idx);
+                }
+                self.info("refreshing all");
+            }
+            KeyCode::Char('b') => match self.pr_url(self.selected) {
+                Some(url) => {
+                    let url = url.to_string();
+                    self.pool.submit(Job::Browse { url });
+                }
+                None => self.error("no PR to open in the browser"),
+            },
+            KeyCode::Char('w') => {
+                self.save();
+            }
+            KeyCode::Char('L') => self.popup = Some(Popup::Log { scroll: usize::MAX }),
+            KeyCode::Char('?') => self.popup = Some(Popup::Help { scroll: 0 }),
+            KeyCode::Char(':') => self.cmdline = Some(String::new()),
+            KeyCode::Char('q') => self.request_quit(),
+            _ if is_ctrl(&key, 'c') => self.request_quit(),
+            _ => {}
+        }
+    }
+
+    /// Scroll the diff of the selected record. In the list, only the keys that do not move the
+    /// selection scroll the diff. Returns whether we handled the key.
+    fn on_diff_nav_key(&mut self, key: KeyEvent, from_list: bool) -> bool {
+        let half = (self.diff_height / 2).max(1);
+        let page = self.diff_height.max(1);
+        let Some(e) = self.entries.get_mut(self.selected) else { return false };
+        let DiffSlot::Ready(_, view) = &e.diff else {
+            return !from_list && matches!(key.code, KeyCode::Char('j' | 'k' | 'g' | 'G' | ']' | '['));
+        };
+        let max = view.lines.len().saturating_sub(1);
+        let cur = e.diff_scroll;
+
+        if let Some(b) = self.pending_bracket.take() {
+            // `]f`/`[f` and `]]`/`[[` jump between files
+            let target = match (b, key.code) {
+                (']', KeyCode::Char('f' | ']')) => view.next_file(cur),
+                ('[', KeyCode::Char('f' | '[')) => view.prev_file(cur),
+                _ => None,
+            };
+            if let Some(t) = target {
+                e.diff_scroll = t;
+            }
+            return true;
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let new = match key.code {
+            KeyCode::Char('d') if ctrl => cur + half,
+            KeyCode::Char('u') if ctrl => cur.saturating_sub(half),
+            KeyCode::Char('f') if ctrl => cur + page,
+            KeyCode::Char('b') if ctrl => cur.saturating_sub(page),
+            KeyCode::Char('J') if from_list => cur + 1,
+            KeyCode::Char('K') if from_list => cur.saturating_sub(1),
+            KeyCode::PageDown => cur + page,
+            KeyCode::PageUp => cur.saturating_sub(page),
+            KeyCode::Char(c @ (']' | '[')) => {
+                self.pending_bracket = Some(c);
+                return true;
+            }
+            KeyCode::Char('n') if !from_list => view.next_file(cur).unwrap_or(cur),
+            KeyCode::Char('p') if !from_list => view.prev_file(cur).unwrap_or(cur),
+            KeyCode::Char('j') | KeyCode::Down if !from_list => cur + 1,
+            KeyCode::Char('k') | KeyCode::Up if !from_list => cur.saturating_sub(1),
+            KeyCode::Char(' ') if !from_list => cur + page,
+            KeyCode::Char('g') | KeyCode::Home if !from_list => 0,
+            KeyCode::Char('G') | KeyCode::End if !from_list => max,
+            _ => return false,
+        };
+        e.diff_scroll = new.min(max);
+        true
+    }
+
+    fn on_diff_key(&mut self, key: KeyEvent) {
+        if self.on_diff_nav_key(key, false) {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left | KeyCode::Char('q') => {
+                self.focus = Focus::List
+            }
+            KeyCode::Enter | KeyCode::Char('i') => self.focus = Focus::Body,
+            KeyCode::Tab => self.focus = self.focus.next(),
+            KeyCode::BackTab => self.focus = self.focus.prev(),
+            KeyCode::Char(':') => self.cmdline = Some(String::new()),
+            KeyCode::Char('?') => self.popup = Some(Popup::Help { scroll: 0 }),
+            KeyCode::Char('L') => self.popup = Some(Popup::Log { scroll: usize::MAX }),
+            _ if is_ctrl(&key, 'c') => self.request_quit(),
+            _ => {}
+        }
+    }
+
+    fn on_editor_key(&mut self, key: KeyEvent) {
+        let focus = self.focus;
+        let Some(mode) = self.focused_editor().map(|s| s.mode) else { return };
+
+        // Ctrl-C leaves insert, visual and search modes like Esc does
+        let key = if is_ctrl(&key, 'c') && mode != EditorMode::Normal {
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        } else {
+            key
+        };
+
+        if mode == EditorMode::Normal {
+            if std::mem::take(&mut self.pending_ctrl_w) {
+                self.focus = match (focus, key.code) {
+                    (_, KeyCode::Char('h')) => Focus::List,
+                    (Focus::Title, KeyCode::Char('k')) => Focus::Diff,
+                    (Focus::Title, KeyCode::Char('j')) => Focus::Body,
+                    (Focus::Body, KeyCode::Char('k')) => Focus::Title,
+                    (_, KeyCode::Char('w')) => focus.next(),
+                    _ => focus,
+                };
+                return;
+            }
+            match key.code {
+                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.pending_ctrl_w = true;
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.focus = Focus::List;
+                    return;
+                }
+                KeyCode::Char(':') => {
+                    self.cmdline = Some(String::new());
+                    return;
+                }
+                KeyCode::Tab => {
+                    self.focus = focus.next();
+                    return;
+                }
+                KeyCode::BackTab => {
+                    self.focus = focus.prev();
+                    return;
+                }
+                KeyCode::Enter if focus == Focus::Title => {
+                    self.focus = Focus::Body;
+                    return;
+                }
+                _ if is_ctrl(&key, 'c') => {
+                    self.request_quit();
+                    return;
+                }
+                _ => {}
+            }
+        } else if focus == Focus::Title && key.code == KeyCode::Enter && mode == EditorMode::Insert {
+            // Enter in the title moves on to the body
+            self.send_to_editor(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            self.focus = Focus::Body;
+            return;
+        }
+        self.send_to_editor(key);
+    }
+
+    fn send_to_editor(&mut self, mut key: KeyEvent) {
+        // edtui binds uppercase letters with SHIFT, which some terminals do not report, so we add SHIFT
+        if let KeyCode::Char(c) = key.code
+            && c.is_ascii_uppercase()
+        {
+            key.modifiers |= KeyModifiers::SHIFT;
+        }
+        let Some(e) = self.entries.get_mut(self.selected) else { return };
+        let state = match self.focus {
+            Focus::Title => &mut e.title,
+            Focus::Body => &mut e.body,
+            _ => return,
+        };
+        self.editor_events.on_key_event(key, state);
+    }
+}
+
+fn is_ctrl(key: &KeyEvent, c: char) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char(c)
+}

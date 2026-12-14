@@ -1,5 +1,10 @@
+pub mod app;
 pub mod cmd;
+pub mod diff;
 pub mod gh;
 pub mod git;
 pub mod ops;
 pub mod schema;
+pub mod tui;
+pub mod ui;
+pub mod worker;
