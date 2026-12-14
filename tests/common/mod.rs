@@ -98,6 +98,30 @@ impl Fixture {
         fs::read_to_string(self.tmp.path().join("gh.log")).unwrap_or_default()
     }
 
+    /// The commit of a branch in the work repository or the remote.
+    pub fn sha(dir: &Path, rev: &str) -> String {
+        git(dir, &["rev-parse", rev]).trim().to_string()
+    }
+
+    /// Push `fix` to the remote, then replace the local `fix` with a different commit.
+    pub fn diverge(&self) {
+        git(&self.work, &["push", "-q", "origin", "fix"]);
+        git(&self.work, &["checkout", "-q", "fix"]);
+        fs::write(self.work.join("a.txt"), "newer\n").unwrap();
+        git(&self.work, &["commit", "-q", "--amend", "-am", "Fix a better"]);
+        git(&self.work, &["checkout", "-q", "main"]);
+    }
+
+    /// Add a commit to `fix` on the remote from another clone, so the work repository does not have it.
+    pub fn push_from_elsewhere(&self) {
+        let other = self.tmp.path().join("other");
+        git(self.tmp.path(), &["clone", "-q", "-b", "fix", self.remote.to_str().unwrap(), "other"]);
+        fs::write(other.join("b.txt"), "b\n").unwrap();
+        git(&other, &["add", "b.txt"]);
+        git(&other, &["commit", "-q", "-m", "Add b"]);
+        git(&other, &["push", "-q", "origin", "fix"]);
+    }
+
     pub fn remote_has_fix(&self) -> bool {
         Command::new("git")
             .args(["rev-parse", "--verify", "--quiet", "refs/heads/fix"])

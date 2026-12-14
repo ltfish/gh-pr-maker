@@ -7,8 +7,9 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, DiffSlot, Focus, Popup};
+use crate::app::{App, Busy, DiffSlot, Focus, Popup};
 use crate::gh::PrView;
+use crate::ops::{RemoteBranch, RemoteState};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let [main, bar] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
@@ -92,8 +93,10 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             let line1 = Line::from(vec![mark, Span::raw(truncate(&title, width.saturating_sub(2)))]);
 
             let mut line2 = vec![Span::raw("  ")];
-            if e.opening {
-                line2.push(Span::styled("opening… ", Style::new().fg(Color::Yellow)));
+            match e.busy {
+                Some(Busy::Opening) => line2.push(Span::styled("opening… ", Style::new().fg(Color::Yellow))),
+                Some(Busy::Pushing) => line2.push(Span::styled("pushing… ", Style::new().fg(Color::Yellow))),
+                None => {}
             }
             match (&rec.pr, &e.status, &e.existing) {
                 (Some(_), Some(view), _) => line2.extend(status_spans(view)),
@@ -105,6 +108,15 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                     Style::new().fg(Color::Yellow),
                 )),
                 (None, _, None) => line2.push(Span::styled("not opened", Style::new().fg(Color::DarkGray))),
+            }
+            match app.remote_branch(idx) {
+                Some(rb) if rb.state() == RemoteState::Ahead => {
+                    line2.push(Span::styled(format!(" ↑{}", rb.ahead), Style::new().fg(Color::Cyan)))
+                }
+                Some(rb) if rb.state() == RemoteState::Differs => {
+                    line2.push(Span::styled(" ± differs", Style::new().fg(Color::Yellow)))
+                }
+                _ => {}
             }
             let dir = rec.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             line2.push(Span::styled(
@@ -172,6 +184,13 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     if let Some(err) = e.status_err.as_ref().or(e.existing_err.as_ref()) {
         head.push(Line::styled(format!("GitHub: {err}"), Style::new().fg(Color::Red)));
     }
+    if let DiffSlot::Ready(info, _) = &e.diff {
+        let name = format!("{}/{}", info.resolved.push_remote, info.resolved.remote_branch);
+        head.push(match &info.remote {
+            Ok(rb) => remote_line(&name, rb),
+            Err(err) => Line::styled(format!("{name}: {err}"), Style::new().fg(Color::Red)),
+        });
+    }
 
     let block = pane(&title, focused);
     let inner = block.inner(area);
@@ -203,6 +222,38 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             }
         }
     }
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
+}
+
+fn remote_line(name: &str, rb: &RemoteBranch) -> Line<'static> {
+    let remote = rb.remote.as_deref().unwrap_or("");
+    let (text, color) = match rb.state() {
+        RemoteState::NotPushed => (format!("{name}: not pushed"), Color::DarkGray),
+        RemoteState::UpToDate => (format!("{name}: up to date at {}", short(&rb.local)), Color::DarkGray),
+        RemoteState::Ahead => (
+            format!(
+                "{name}: {} new local commit(s) to push, {} → {}",
+                rb.ahead,
+                short(remote),
+                short(&rb.local)
+            ),
+            Color::Cyan,
+        ),
+        RemoteState::Differs => (
+            format!(
+                "{name}: differs, local {} ({} new), remote {} ({} not in local); f force pushes",
+                short(&rb.local),
+                rb.ahead,
+                short(remote),
+                rb.behind
+            ),
+            Color::Yellow,
+        ),
+    };
+    Line::styled(text, Style::new().fg(color))
 }
 
 fn mode_label(mode: EditorMode) -> Span<'static> {
@@ -262,7 +313,7 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
     }
     let hints = match app.focus {
         Focus::List => {
-            "j/k move · a approve · o open · O open all · e edit · D diff · r refresh · b browser · w save · L log · ? help · q quit"
+            "j/k move · a approve · o open · O open all · f push · e edit · D diff · r refresh · b browser · w save · L log · ? help · q quit"
         }
         Focus::Diff => "j/k scroll · ^d/^u half page · ]f/[f file · D hide · h back · ? help",
         Focus::Title | Focus::Body => {
@@ -313,6 +364,8 @@ List
   a or Space      approve or unapprove the PR
   o               open the selected approved PR (push, then gh pr create)
   O               open every approved PR that is not open yet
+  f               force push the branch if it differs from the remote branch
+  F               force push every branch that differs from its remote branch
   e, i or Enter   edit the body; t edits the title
   l               focus the diff
   D               hide or show the diff panel
@@ -339,7 +392,7 @@ Editor (vim keys from edtui)
 
 Commands (type : anywhere)
   :w  :wq  :x  :q  :q!  :e! (revert this PR's edits)
-  :approve  :open  :openall  :log  :<n> (go to PR n)
+  :approve  :open  :openall  :push  :pushall  :log  :<n> (go to PR n)
   :diff (hide or show the diff panel)";
 
 fn draw_popup(f: &mut Frame, app: &mut App) {
@@ -365,6 +418,43 @@ fn draw_popup(f: &mut Frame, app: &mut App) {
                 lines.push(Line::styled(format!("  {target}"), Style::new().fg(Color::DarkGray)));
             }
             lines.push(Line::raw(""));
+            if app.tools.dry_run {
+                lines
+                    .push(Line::styled("Dry run: commands are only logged.", Style::new().fg(Color::Yellow)));
+            }
+            lines.push(Line::from("y to confirm, any other key to cancel"));
+            let r = centered(area, 70, 50);
+            f.render_widget(Clear, r);
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(pane("Confirm", true)), r);
+        }
+        Popup::ConfirmPush(targets) => {
+            let mut lines =
+                vec![Line::from(format!("Force push {} branch(es)?", targets.len())).bold(), Line::raw("")];
+            for (idx, expect) in targets {
+                let rec = app.record(*idx);
+                let e = &app.entries[*idx];
+                lines.push(Line::from(format!("• {}", crate::app::editor_text(&e.title))));
+                if let (DiffSlot::Ready(info, _), Some(rb)) = (&e.diff, app.remote_branch(*idx)) {
+                    let r = &info.resolved;
+                    let mut text = format!(
+                        "  {} → {}/{}: replace {} with {}",
+                        rec.branch,
+                        r.push_remote,
+                        r.remote_branch,
+                        short(expect),
+                        short(&rb.local)
+                    );
+                    if rb.behind > 0 {
+                        text.push_str(&format!(", dropping {} remote commit(s)", rb.behind));
+                    }
+                    lines.push(Line::styled(text, Style::new().fg(Color::DarkGray)));
+                }
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                "The push fails if the remote branch has changed since the last refresh.",
+                Style::new().fg(Color::DarkGray),
+            ));
             if app.tools.dry_run {
                 lines
                     .push(Line::styled("Dry run: commands are only logged.", Style::new().fg(Color::Yellow)));

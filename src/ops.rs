@@ -1,4 +1,4 @@
-//! Operations on one PR record: resolving defaults, loading the diff, and opening the PR.
+//! Operations on one PR record: resolving defaults, loading the diff, opening the PR, and pushing the branch.
 
 use anyhow::{Context, Result, bail};
 
@@ -101,12 +101,68 @@ pub fn resolve(tools: &Tools, rec: &PrRecord) -> Result<Resolved> {
     Ok(Resolved { repo, base, base_ref, push_remote, remote_branch, head_owner, head })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteState {
+    /// The remote branch does not exist.
+    NotPushed,
+    UpToDate,
+    /// The local branch has new commits on top of the remote branch.
+    Ahead,
+    /// The remote branch has commits that the local branch does not have, so only a force push updates it.
+    Differs,
+}
+
+/// The local branch of a record compared with its branch on the push remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBranch {
+    pub local: String,
+    pub remote: Option<String>,
+    /// The number of commits only on the local branch.
+    pub ahead: usize,
+    /// The number of commits only on the remote branch.
+    pub behind: usize,
+}
+
+impl RemoteBranch {
+    pub fn state(&self) -> RemoteState {
+        match &self.remote {
+            None => RemoteState::NotPushed,
+            Some(r) if *r == self.local => RemoteState::UpToDate,
+            Some(_) if self.behind == 0 => RemoteState::Ahead,
+            Some(_) => RemoteState::Differs,
+        }
+    }
+
+    /// Whether a push would change the remote branch.
+    pub fn needs_push(&self) -> bool {
+        matches!(self.state(), RemoteState::Ahead | RemoteState::Differs)
+    }
+}
+
+pub fn remote_branch(tools: &Tools, rec: &PrRecord, r: &Resolved) -> Result<RemoteBranch> {
+    let dir = rec.abs_dir.as_path();
+    let local = git::rev_parse(tools, dir, &format!("refs/heads/{}", rec.branch))?
+        .with_context(|| format!("local branch {} does not exist", rec.branch))?;
+    let remote = git::ls_remote_branch(tools, dir, &r.push_remote, &r.remote_branch)?;
+    let (mut ahead, mut behind) = (0, 0);
+    if let Some(sha) = remote.as_deref().filter(|sha| *sha != local) {
+        // We need the remote commit locally to count the commits on each side
+        if git::rev_parse(tools, dir, sha)?.is_none() {
+            git::fetch_branch(tools, dir, &r.push_remote, &r.remote_branch)?;
+        }
+        (ahead, behind) = git::ahead_behind(tools, dir, &local, sha)?;
+    }
+    Ok(RemoteBranch { local, remote, ahead, behind })
+}
+
 #[derive(Debug, Clone)]
 pub struct DiffInfo {
     pub resolved: Resolved,
     /// The commits in the PR, newest first.
     pub commits: Vec<String>,
     pub diff: String,
+    /// The remote branch, or the error from querying the push remote.
+    pub remote: Result<RemoteBranch, String>,
 }
 
 pub fn load_diff(tools: &Tools, rec: &PrRecord) -> Result<DiffInfo> {
@@ -116,7 +172,8 @@ pub fn load_diff(tools: &Tools, rec: &PrRecord) -> Result<DiffInfo> {
     let mb = git::merge_base(tools, dir, &resolved.base_ref, &head)?;
     let commits = git::log_oneline(tools, dir, &mb, &head)?;
     let diff = git::diff(tools, dir, &mb, &head)?;
-    Ok(DiffInfo { resolved, commits, diff })
+    let remote = remote_branch(tools, rec, &resolved).map_err(|e| format!("{e:#}"));
+    Ok(DiffInfo { resolved, commits, diff, remote })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,10 +225,18 @@ pub fn open_pr(
         }
     }
 
-    let push_args_display = cmd::display(
-        &tools.git,
-        &["push", "-u", &r.push_remote, &format!("refs/heads/{}:refs/heads/{}", rec.branch, r.remote_branch)],
-    );
+    match remote_branch(tools, rec, &r) {
+        Ok(rb) if rb.state() == RemoteState::Differs => bail!(
+            "{}/{} differs from the local branch; force push it with `f` first",
+            r.push_remote,
+            r.remote_branch
+        ),
+        Ok(_) => {}
+        Err(e) if tools.dry_run => log(format!("warning: {e:#}")),
+        Err(e) => return Err(e),
+    }
+
+    let push_args_display = push_display(tools, rec, &r, None);
     let create = gh::CreateArgs {
         repo: &r.repo,
         base: &r.base,
@@ -191,7 +256,7 @@ pub fn open_pr(
     }
 
     log(format!("$ {push_args_display}"));
-    let out = git::push(tools, dir, &r.push_remote, &rec.branch, &r.remote_branch)?;
+    let out = git::push(tools, dir, &r.push_remote, &rec.branch, &r.remote_branch, None)?;
     for line in out.lines().filter(|l| !l.trim().is_empty()) {
         log(format!("  {line}"));
     }
@@ -203,4 +268,38 @@ pub fn open_pr(
         url,
         opened_at: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
     }))
+}
+
+fn push_display(tools: &Tools, rec: &PrRecord, r: &Resolved, expect: Option<&str>) -> String {
+    let args = git::push_args(&r.push_remote, &rec.branch, &r.remote_branch, expect);
+    cmd::display(&tools.git, &args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    Pushed,
+    DryRun,
+}
+
+/// Force push the branch of a record. The push only succeeds if the remote branch still points to
+/// `expect`, which is the remote commit the user saw.
+pub fn force_push(
+    tools: &Tools,
+    rec: &PrRecord,
+    expect: &str,
+    log: &mut dyn FnMut(String),
+) -> Result<PushOutcome> {
+    let r = resolve(tools, rec)?;
+    let display = push_display(tools, rec, &r, Some(expect));
+    if tools.dry_run {
+        log(format!("[dry-run] {display}"));
+        return Ok(PushOutcome::DryRun);
+    }
+    log(format!("$ {display}"));
+    let out =
+        git::push(tools, rec.abs_dir.as_path(), &r.push_remote, &rec.branch, &r.remote_branch, Some(expect))?;
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        log(format!("  {line}"));
+    }
+    Ok(PushOutcome::Pushed)
 }

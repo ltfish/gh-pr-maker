@@ -4,7 +4,7 @@ use std::fs;
 
 use common::Fixture;
 use gh_pr_maker::cmd::Tools;
-use gh_pr_maker::ops::{self, OpenOutcome};
+use gh_pr_maker::ops::{self, OpenOutcome, PushOutcome, RemoteState};
 
 #[test]
 fn resolve_and_diff() {
@@ -131,4 +131,84 @@ fn open_refuses_bad_records() {
     let err = ops::open_pr(&fx.tools, &rec, "T", "B", &mut |_| {}).unwrap_err().to_string();
     assert!(err.contains("already open"), "{err}");
     assert!(!fx.remote_has_fix());
+}
+
+fn remote_state(fx: &Fixture) -> ops::RemoteBranch {
+    ops::load_diff(&fx.tools, &fx.record()).unwrap().remote.unwrap()
+}
+
+#[test]
+fn remote_branch_states() {
+    let fx = Fixture::new();
+    assert_eq!(remote_state(&fx).state(), RemoteState::NotPushed);
+
+    common::git(&fx.work, &["push", "-q", "origin", "fix"]);
+    assert_eq!(remote_state(&fx).state(), RemoteState::UpToDate);
+
+    common::git(&fx.work, &["push", "-q", "-f", "origin", "fix~1:refs/heads/fix"]);
+    let rb = remote_state(&fx);
+    assert_eq!((rb.state(), rb.ahead, rb.behind), (RemoteState::Ahead, 1, 0));
+
+    let fx = Fixture::new();
+    fx.diverge();
+    let rb = remote_state(&fx);
+    assert_eq!((rb.state(), rb.ahead, rb.behind), (RemoteState::Differs, 1, 1));
+    assert_eq!(rb.local, Fixture::sha(&fx.work, "fix"));
+    assert_eq!(rb.remote.unwrap(), Fixture::sha(&fx.remote, "fix"));
+
+    // the remote commit is not in the work repository, so we fetch it
+    let fx = Fixture::new();
+    common::git(&fx.work, &["push", "-q", "origin", "fix"]);
+    fx.push_from_elsewhere();
+    let rb = remote_state(&fx);
+    assert_eq!((rb.state(), rb.ahead, rb.behind), (RemoteState::Differs, 0, 1));
+}
+
+#[test]
+fn force_push_replaces_diverged_branch() {
+    let fx = Fixture::new();
+    fx.diverge();
+    let expect = Fixture::sha(&fx.remote, "fix");
+    let mut log = Vec::new();
+    let out = ops::force_push(&fx.tools, &fx.record(), &expect, &mut |l| log.push(l)).unwrap();
+    assert_eq!(out, PushOutcome::Pushed);
+    assert_eq!(Fixture::sha(&fx.remote, "fix"), Fixture::sha(&fx.work, "fix"));
+    assert!(log[0].contains(&format!("--force-with-lease=refs/heads/fix:{expect}")), "{log:?}");
+    assert_eq!(remote_state(&fx).state(), RemoteState::UpToDate);
+}
+
+#[test]
+fn force_push_refuses_moved_remote() {
+    let fx = Fixture::new();
+    fx.diverge();
+    let expect = Fixture::sha(&fx.remote, "fix");
+    fx.push_from_elsewhere();
+    let moved = Fixture::sha(&fx.remote, "fix");
+    let err = ops::force_push(&fx.tools, &fx.record(), &expect, &mut |_| {}).unwrap_err().to_string();
+    assert!(err.contains("git push failed"), "{err}");
+    assert_eq!(Fixture::sha(&fx.remote, "fix"), moved);
+}
+
+#[test]
+fn force_push_dry_run_changes_nothing() {
+    let fx = Fixture::new();
+    fx.diverge();
+    let expect = Fixture::sha(&fx.remote, "fix");
+    let tools = Tools { dry_run: true, ..fx.tools.clone() };
+    let mut log = Vec::new();
+    let out = ops::force_push(&tools, &fx.record(), &expect, &mut |l| log.push(l)).unwrap();
+    assert_eq!(out, PushOutcome::DryRun);
+    assert_eq!(Fixture::sha(&fx.remote, "fix"), expect);
+    assert!(log.iter().any(|l| l.contains("[dry-run]") && l.contains("--force-with-lease")), "{log:?}");
+}
+
+#[test]
+fn open_refuses_differing_branch() {
+    let fx = Fixture::new();
+    fx.diverge();
+    let expect = Fixture::sha(&fx.remote, "fix");
+    let err = ops::open_pr(&fx.tools, &fx.record(), "T", "B", &mut |_| {}).unwrap_err().to_string();
+    assert!(err.contains("origin/fix differs") && err.contains("force push it with `f`"), "{err}");
+    assert_eq!(Fixture::sha(&fx.remote, "fix"), expect);
+    assert!(!fx.gh_log().contains("pr create"));
 }

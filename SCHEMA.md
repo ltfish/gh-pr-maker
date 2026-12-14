@@ -104,8 +104,9 @@ When you open an approved PR, gh-pr-maker does the following:
 2. Checks that `branch` has commits on top of `base`.
 3. Looks for an open PR with the same head. If there is one, gh-pr-maker links it in `pr` and does not create a
    new PR.
-4. Runs `git push -u <push_remote> <branch>:<remote branch>`. A push that is not a fast-forward fails; gh-pr-maker
-   does not force-push.
-5. Runs `gh pr create` with the title, body, and the optional fields, and records the new PR in `pr`.
+4. Checks that the remote branch, if it exists, does not differ from `branch`. If it does, opening fails, and you
+   need to force push the branch first with `f` (see the README).
+5. Runs `git push -u <push_remote> <branch>:<remote branch>`.
+6. Runs `gh pr create` with the title, body, and the optional fields, and records the new PR in `pr`.
 
 A record with `pr` is never opened again.

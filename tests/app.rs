@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use common::Fixture;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use gh_pr_maker::app::{App, DiffSlot, Focus, Popup, editor_text};
+use gh_pr_maker::ops::RemoteState;
 use gh_pr_maker::schema::PrFile;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -226,4 +227,37 @@ fn toggle_diff_panel() {
     assert_eq!(app.focus, Focus::Diff);
     let screen = render(&mut app);
     assert!(screen.contains("Diff · o/r") && screen.contains("+new"), "{screen}");
+}
+
+#[test]
+fn force_push_differing_branch() {
+    let fx = Fixture::new();
+    let mut app = start(&fx);
+    // the branch is not pushed yet, so there is nothing to push
+    keys(&mut app, "f");
+    assert!(app.popup.is_none());
+    assert!(app.message.as_ref().unwrap().0.contains("opening the PR pushes it"));
+
+    fx.diverge();
+    keys(&mut app, "r");
+    wait(&mut app, "the remote state", |a| {
+        a.remote_branch(0).is_some_and(|rb| rb.state() == RemoteState::Differs)
+    });
+    let screen = render(&mut app);
+    assert!(screen.contains("± differs"), "{screen}");
+    assert!(screen.contains("origin/fix: differs"), "{screen}");
+
+    keys(&mut app, "F");
+    assert!(matches!(app.popup, Some(Popup::ConfirmPush(_))));
+    let screen = render(&mut app);
+    assert!(screen.contains("Force push 1 branch(es)?"), "{screen}");
+    assert!(screen.contains("dropping 1 remote commit(s)"), "{screen}");
+    keys(&mut app, "y");
+    wait(&mut app, "the push", |a| a.remote_branch(0).is_some_and(|rb| rb.state() == RemoteState::UpToDate));
+    assert_eq!(Fixture::sha(&fx.remote, "fix"), Fixture::sha(&fx.work, "fix"));
+    assert!(render(&mut app).contains("origin/fix: up to date"));
+
+    keys(&mut app, ":push\n");
+    assert!(app.popup.is_none());
+    assert!(app.message.as_ref().unwrap().0.contains("up to date"));
 }

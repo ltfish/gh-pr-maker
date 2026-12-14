@@ -12,7 +12,7 @@ use edtui::{EditorEventHandler, EditorMode, EditorState, Lines};
 use crate::cmd::Tools;
 use crate::diff::DiffView;
 use crate::gh::{ListedPr, PrView};
-use crate::ops::{DiffInfo, OpenOutcome};
+use crate::ops::{DiffInfo, OpenOutcome, PushOutcome, RemoteBranch};
 use crate::schema::{PrFile, PrRecord};
 use crate::worker::{Job, Msg, Pool};
 
@@ -51,6 +51,19 @@ impl Focus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    Opening,
+    Pushing,
+}
+
+/// A queued action that changes GitHub or a remote.
+enum Action {
+    Open(usize),
+    /// Force push the branch of a record, replacing the given remote commit.
+    Push(usize, String),
+}
+
 pub enum DiffSlot {
     Loading,
     Ready(Box<DiffInfo>, DiffView),
@@ -69,14 +82,20 @@ pub struct Entry {
     /// A PR on GitHub with the same head that the record does not link to yet.
     pub existing: Option<ListedPr>,
     pub existing_err: Option<String>,
-    pub opening: bool,
+    pub busy: Option<Busy>,
 }
 
 pub enum Popup {
     ConfirmOpen(Vec<usize>),
+    /// The records to force push, each with the remote commit that the push replaces.
+    ConfirmPush(Vec<(usize, String)>),
     Quit,
-    Log { scroll: usize },
-    Help { scroll: usize },
+    Log {
+        scroll: usize,
+    },
+    Help {
+        scroll: usize,
+    },
 }
 
 pub struct App {
@@ -102,8 +121,9 @@ pub struct App {
     clipboard: Clipboard,
     pending_ctrl_w: bool,
     pending_bracket: Option<char>,
-    open_queue: VecDeque<usize>,
-    opening: bool,
+    queue: VecDeque<Action>,
+    /// Whether an action from `queue` is running.
+    running: bool,
     pool: Pool,
     rx: Receiver<Msg>,
     last_refresh: Instant,
@@ -141,7 +161,7 @@ impl App {
                 status_loading: false,
                 existing: None,
                 existing_err: None,
-                opening: false,
+                busy: None,
             })
             .collect();
         let mut app = App {
@@ -163,8 +183,8 @@ impl App {
             clipboard,
             pending_ctrl_w: false,
             pending_bracket: None,
-            open_queue: VecDeque::new(),
-            opening: false,
+            queue: VecDeque::new(),
+            running: false,
             pool,
             rx,
             last_refresh: Instant::now(),
@@ -283,7 +303,61 @@ impl App {
     }
 
     fn can_open(&self, idx: usize) -> bool {
-        self.file.prs[idx].pr.is_none() && !self.entries[idx].opening
+        self.file.prs[idx].pr.is_none() && self.entries[idx].busy.is_none()
+    }
+
+    /// The loaded remote branch of a record.
+    pub fn remote_branch(&self, idx: usize) -> Option<&RemoteBranch> {
+        match &self.entries[idx].diff {
+            DiffSlot::Ready(info, _) => info.remote.as_ref().ok(),
+            _ => None,
+        }
+    }
+
+    /// The remote commit that a force push of the record would replace, if the record needs a push.
+    fn push_target(&self, idx: usize) -> Option<String> {
+        if self.entries[idx].busy.is_some() {
+            return None;
+        }
+        self.remote_branch(idx).filter(|rb| rb.needs_push()).and_then(|rb| rb.remote.clone())
+    }
+
+    fn request_push_selected(&mut self) {
+        let idx = self.selected;
+        if let Some(expect) = self.push_target(idx) {
+            self.popup = Some(Popup::ConfirmPush(vec![(idx, expect)]));
+            return;
+        }
+        let why = match (&self.entries[idx].diff, self.remote_branch(idx)) {
+            _ if self.entries[idx].busy.is_some() => "this PR is busy",
+            (DiffSlot::Ready(info, _), None) if info.remote.is_err() => "the remote branch is unknown",
+            (DiffSlot::Ready(..), Some(rb)) if rb.remote.is_none() => {
+                "the branch is not pushed yet; opening the PR pushes it"
+            }
+            (DiffSlot::Ready(..), Some(_)) => "the remote branch is up to date",
+            _ => "the branch is not loaded",
+        };
+        self.error(format!("nothing to push: {why}"));
+    }
+
+    fn request_push_all(&mut self) {
+        let todo: Vec<(usize, String)> =
+            (0..self.entries.len()).filter_map(|i| self.push_target(i).map(|sha| (i, sha))).collect();
+        if todo.is_empty() {
+            self.error("no branches differ from their remote branches");
+        } else {
+            self.popup = Some(Popup::ConfirmPush(todo));
+        }
+    }
+
+    fn start_push(&mut self, targets: Vec<(usize, String)>) {
+        for (idx, expect) in targets {
+            if self.entries[idx].busy.is_none() {
+                self.entries[idx].busy = Some(Busy::Pushing);
+                self.queue.push_back(Action::Push(idx, expect));
+            }
+        }
+        self.run_next();
     }
 
     fn request_open_selected(&mut self) {
@@ -314,24 +388,33 @@ impl App {
         }
         for idx in indices {
             if self.can_open(idx) {
-                self.entries[idx].opening = true;
-                self.open_queue.push_back(idx);
+                self.entries[idx].busy = Some(Busy::Opening);
+                self.queue.push_back(Action::Open(idx));
             }
         }
-        self.open_next();
+        self.run_next();
     }
 
-    /// Open the queued PRs one at a time.
-    fn open_next(&mut self) {
-        if self.opening {
+    /// Run the queued actions one at a time.
+    fn run_next(&mut self) {
+        if self.running {
             return;
         }
-        let Some(idx) = self.open_queue.pop_front() else { return };
-        self.opening = true;
-        self.sync_editors();
-        let rec = self.file.prs[idx].clone();
-        self.info(format!("opening {} ...", rec.key()));
-        self.pool.submit(Job::Open { idx, title: rec.title.clone(), body: rec.body.clone(), rec });
+        let Some(action) = self.queue.pop_front() else { return };
+        self.running = true;
+        match action {
+            Action::Open(idx) => {
+                self.sync_editors();
+                let rec = self.file.prs[idx].clone();
+                self.info(format!("opening {} ...", rec.key()));
+                self.pool.submit(Job::Open { idx, title: rec.title.clone(), body: rec.body.clone(), rec });
+            }
+            Action::Push(idx, expect) => {
+                let rec = self.file.prs[idx].clone();
+                self.info(format!("pushing {} ...", rec.key()));
+                self.pool.submit(Job::Push { idx, rec, expect });
+            }
+        }
     }
 
     pub fn drain_messages(&mut self) {
@@ -374,13 +457,13 @@ impl App {
                     Err(err) => e.status_err = Some(err),
                 }
             }
-            Msg::OpenLog { idx, line } => {
+            Msg::Log { idx, line } => {
                 let key = self.file.prs[idx].key();
                 self.log.push(format!("[{key}] {line}"));
             }
             Msg::Opened { idx, result } => {
-                self.opening = false;
-                self.entries[idx].opening = false;
+                self.running = false;
+                self.entries[idx].busy = None;
                 let key = self.file.prs[idx].key();
                 match result {
                     Ok(OpenOutcome::Created(pr)) | Ok(OpenOutcome::Linked(pr)) => {
@@ -389,12 +472,28 @@ impl App {
                         self.entries[idx].existing = None;
                         self.save();
                         self.info(msg);
+                        self.load(idx);
                         self.refresh_status(idx);
                     }
                     Ok(OpenOutcome::DryRun) => self.info(format!("{key}: dry run done, see the log (L)")),
                     Err(err) => self.error(format!("{key}: {err}")),
                 }
-                self.open_next();
+                self.run_next();
+            }
+            Msg::Pushed { idx, result } => {
+                self.running = false;
+                self.entries[idx].busy = None;
+                let key = self.file.prs[idx].key();
+                match result {
+                    Ok(PushOutcome::Pushed) => {
+                        self.info(format!("{key}: pushed"));
+                        self.load(idx);
+                        self.refresh_status(idx);
+                    }
+                    Ok(PushOutcome::DryRun) => self.info(format!("{key}: dry run done, see the log (L)")),
+                    Err(err) => self.error(format!("{key}: {err}")),
+                }
+                self.run_next();
             }
             Msg::Browsed { result } => {
                 if let Err(err) = result {
@@ -478,6 +577,13 @@ impl App {
                     self.info("cancelled");
                 }
             }
+            Popup::ConfirmPush(targets) => {
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.start_push(targets);
+                } else {
+                    self.info("cancelled");
+                }
+            }
             Popup::Quit => match key.code {
                 KeyCode::Char('s') | KeyCode::Char('y') => {
                     if self.save() {
@@ -547,6 +653,8 @@ impl App {
             "approve" => self.toggle_approved(),
             "open" => self.request_open_selected(),
             "openall" => self.request_open_all(),
+            "push" => self.request_push_selected(),
+            "pushall" => self.request_push_all(),
             "log" => self.popup = Some(Popup::Log { scroll: usize::MAX }),
             "diff" => self.toggle_diff(),
             "help" | "h" => self.popup = Some(Popup::Help { scroll: 0 }),
@@ -604,6 +712,8 @@ impl App {
             KeyCode::Char('a') | KeyCode::Char(' ') => self.toggle_approved(),
             KeyCode::Char('o') => self.request_open_selected(),
             KeyCode::Char('O') => self.request_open_all(),
+            KeyCode::Char('f') => self.request_push_selected(),
+            KeyCode::Char('F') => self.request_push_all(),
             KeyCode::Char('r') => {
                 self.load(self.selected);
                 self.refresh_status(self.selected);

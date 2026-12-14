@@ -6,7 +6,7 @@ use std::thread;
 
 use crate::cmd::Tools;
 use crate::gh::{self, ListedPr, PrView};
-use crate::ops::{self, DiffInfo, OpenOutcome};
+use crate::ops::{self, DiffInfo, OpenOutcome, PushOutcome};
 use crate::schema::PrRecord;
 
 pub enum Job {
@@ -25,17 +25,42 @@ pub enum Job {
         title: String,
         body: String,
     },
+    /// Force push the branch. `expect` is the remote commit that the push may replace.
+    Push {
+        idx: usize,
+        rec: PrRecord,
+        expect: String,
+    },
     Browse {
         url: String,
     },
 }
 
 pub enum Msg {
-    Loaded { idx: usize, result: Result<Loaded, String> },
-    Status { idx: usize, result: Result<PrView, String> },
-    OpenLog { idx: usize, line: String },
-    Opened { idx: usize, result: Result<OpenOutcome, String> },
-    Browsed { result: Result<(), String> },
+    Loaded {
+        idx: usize,
+        result: Result<Box<Loaded>, String>,
+    },
+    Status {
+        idx: usize,
+        result: Result<PrView, String>,
+    },
+    /// A progress line of opening a PR or pushing a branch.
+    Log {
+        idx: usize,
+        line: String,
+    },
+    Opened {
+        idx: usize,
+        result: Result<OpenOutcome, String>,
+    },
+    Pushed {
+        idx: usize,
+        result: Result<PushOutcome, String>,
+    },
+    Browsed {
+        result: Result<(), String>,
+    },
 }
 
 pub struct Loaded {
@@ -79,22 +104,31 @@ impl Pool {
 fn run(tools: &Tools, job: Job, out: &Sender<Msg>) {
     let msg = match job {
         Job::Load { idx, rec } => {
-            Msg::Loaded { idx, result: load(tools, &rec).map_err(|e| format!("{e:#}")) }
+            Msg::Loaded { idx, result: load(tools, &rec).map(Box::new).map_err(|e| format!("{e:#}")) }
         }
         Job::Status { idx, url } => {
             Msg::Status { idx, result: gh::pr_view(tools, &url).map_err(|e| format!("{e:#}")) }
         }
         Job::Open { idx, rec, title, body } => {
-            let log_out = out.clone();
-            let mut log = move |line: String| {
-                let _ = log_out.send(Msg::OpenLog { idx, line });
-            };
+            let mut log = logger(out, idx);
             let result = ops::open_pr(tools, &rec, &title, &body, &mut log).map_err(|e| format!("{e:#}"));
             Msg::Opened { idx, result }
+        }
+        Job::Push { idx, rec, expect } => {
+            let mut log = logger(out, idx);
+            let result = ops::force_push(tools, &rec, &expect, &mut log).map_err(|e| format!("{e:#}"));
+            Msg::Pushed { idx, result }
         }
         Job::Browse { url } => Msg::Browsed { result: gh::browse(tools, &url).map_err(|e| format!("{e:#}")) },
     };
     let _ = out.send(msg);
+}
+
+fn logger(out: &Sender<Msg>, idx: usize) -> impl FnMut(String) {
+    let out = out.clone();
+    move |line| {
+        let _ = out.send(Msg::Log { idx, line });
+    }
 }
 
 fn load(tools: &Tools, rec: &PrRecord) -> anyhow::Result<Loaded> {

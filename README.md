@@ -38,8 +38,11 @@ Set `GH_PR_MAKER_GH` or `GH_PR_MAKER_GIT` to use a different `gh` or `git` binar
 ```
 
 The left pane lists the PRs. `✓` marks an approved PR and `*` marks unsaved edits. The second line shows the PR
-state, failing (`✗`) and pending (`●`) checks, and the review decision. gh-pr-maker refreshes the status every
-60 seconds.
+state, failing (`✗`) and pending (`●`) checks, and the review decision, followed by `↑N` when the local branch
+has `N` new commits to push, or `± differs` when the local branch differs from the remote branch.
+gh-pr-maker refreshes the status every 60 seconds.
+
+The diff panel shows the state of the remote branch, such as `origin/fix: up to date at 1a2b3c4`.
 
 ## KEYS
 
@@ -53,6 +56,8 @@ Press `?` in the program for the full list.
 | `a` or Space | Approve or unapprove the PR. |
 | `o` | Open the selected approved PR. |
 | `O` | Open every approved PR that is not open yet. |
+| `f` | Force push the selected branch if it differs from its remote branch. |
+| `F` | Force push every branch that differs from its remote branch. |
 | `e`, `i` or Enter | Edit the body. `t` edits the title. |
 | `l` | Focus the diff. |
 | `D` | Hide or show the diff panel. The editor fills the right side while the diff panel is hidden. |
@@ -82,9 +87,21 @@ In normal mode:
 | `:q!` | Quit without saving. |
 | `:e!` | Discard the unsaved title and body edits of the selected PR. |
 | `:approve`, `:open`, `:openall` | Same as `a`, `o`, and `O`. |
+| `:push`, `:pushall` | Same as `f` and `F`. |
 | `:diff` | Hide or show the diff panel. |
 | `:N` | Go to PR number `N`. |
 | `:log`, `:help` | Show the log or the help. |
+
+## FORCE PUSHING
+
+`f` and `F` update the remote branch of a PR after you rebase or amend the local branch, whether or not the PR is
+open. They only push branches that already exist on the push remote and that the local branch is ahead of or
+differs from. A branch that has not been pushed yet is pushed when you open its PR.
+
+gh-pr-maker asks before pushing, and runs
+`git push -u --force-with-lease=refs/heads/<remote branch>:<commit> <push_remote> <branch>:<remote branch>`, where
+`<commit>` is the remote commit shown in the confirmation. If someone else pushed to the remote branch since the
+last refresh, the push fails and the remote branch does not change. Press `r` to refresh and try again.
 
 ## TESTS
 
