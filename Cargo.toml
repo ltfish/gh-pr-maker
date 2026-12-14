@@ -1,0 +1,17 @@
+[package]
+name = "gh-pr-maker"
+version = "0.1.0"
+edition = "2024"
+description = "Review, edit, and open a batch of GitHub pull requests from a JSON file"
+license = "MIT"
+rust-version = "1.88"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

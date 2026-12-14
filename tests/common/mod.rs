@@ -1,0 +1,110 @@
+//! Temporary git repositories and a fake `gh` for tests.
+#![allow(dead_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use gh_pr_maker::cmd::Tools;
+use gh_pr_maker::schema::{PrFile, PrRecord};
+use tempfile::TempDir;
+
+pub struct Fixture {
+    pub tmp: TempDir,
+    pub work: PathBuf,
+    pub remote: PathBuf,
+    pub tools: Tools,
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The fake `gh` writes its arguments to `gh.log` and the body of `pr create` to `body.txt`.
+/// `pr list` prints `list.json` if it exists.
+const FAKE_GH: &str = r#"#!/bin/sh
+D="$(dirname "$0")"
+echo "$*" >> "$D/gh.log"
+case "$1 $2" in
+  "repo view") echo main ;;
+  "pr list") if [ -f "$D/list.json" ]; then cat "$D/list.json"; else echo '[]'; fi ;;
+  "pr create") cat > "$D/body.txt"; echo "https://github.com/o/r/pull/17" ;;
+  "pr view")
+    case "$*" in
+      *--web*) ;;
+      *) echo '{"number":17,"url":"https://github.com/o/r/pull/17","state":"OPEN","isDraft":false,"reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]}' ;;
+    esac ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+"#;
+
+impl Fixture {
+    /// A work repository with `main` and a branch `fix` one commit ahead, and a bare remote.
+    pub fn new() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("remote.git");
+        let work = tmp.path().join("work");
+        fs::create_dir(&work).unwrap();
+        git(tmp.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]);
+        git(&work, &["init", "-q", "-b", "main"]);
+        fs::write(work.join("a.txt"), "old\n").unwrap();
+        git(&work, &["add", "a.txt"]);
+        git(&work, &["commit", "-q", "-m", "init"]);
+        git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&work, &["push", "-q", "origin", "main"]);
+        git(&work, &["checkout", "-q", "-b", "fix"]);
+        fs::write(work.join("a.txt"), "new\n").unwrap();
+        git(&work, &["commit", "-q", "-am", "Fix a"]);
+        git(&work, &["checkout", "-q", "main"]);
+
+        let gh = tmp.path().join("gh");
+        fs::write(&gh, FAKE_GH).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools { gh, ..Tools::default() };
+        Fixture { tmp, work, remote, tools }
+    }
+
+    pub fn record(&self) -> PrRecord {
+        PrRecord {
+            dir: "work".into(),
+            abs_dir: self.work.clone(),
+            branch: "fix".into(),
+            title: "Fix a".into(),
+            body: "Body line 1\nline 2\n".into(),
+            repo: Some("o/r".into()),
+            head: Some("me:fix".into()),
+            labels: vec!["bug".into()],
+            ..Default::default()
+        }
+    }
+
+    /// Write a PR file with one record next to the repositories and return its path.
+    pub fn write_file(&self, rec: PrRecord) -> PathBuf {
+        let path = self.tmp.path().join("prs.json");
+        let file = PrFile { version: 1, prs: vec![rec], extra: Default::default() };
+        file.save(&path).unwrap();
+        path
+    }
+
+    pub fn gh_log(&self) -> String {
+        fs::read_to_string(self.tmp.path().join("gh.log")).unwrap_or_default()
+    }
+
+    pub fn remote_has_fix(&self) -> bool {
+        Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "refs/heads/fix"])
+            .current_dir(&self.remote)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+}

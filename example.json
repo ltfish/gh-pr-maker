@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "prs": [
+    {
+      "id": "example-fix",
+      "dir": "/path/to/repo",
+      "branch": "fix/something",
+      "title": "Component: Fix something.",
+      "body": "Component used to do X, which broke Y.\n\nNow Component does Z.\n",
+      "repo": "OWNER/NAME",
+      "base": "master",
+      "push_remote": "origin",
+      "labels": ["bug"]
+    }
+  ]
+}
