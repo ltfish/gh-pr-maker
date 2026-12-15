@@ -6,6 +6,10 @@ description = "Review, edit, and open a batch of GitHub pull requests from a JSO
 license = "MIT"
 rust-version = "1.88"
 
+[[bin]]
+name = "gpm"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
