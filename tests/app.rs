@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use common::Fixture;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use gh_pr_maker::app::{App, DiffSlot, Focus, Popup, editor_text};
+use gh_pr_maker::app::{App, DiffSlot, FilterItem, Focus, Popup, editor_text};
 use gh_pr_maker::ops::RemoteState;
-use gh_pr_maker::schema::PrFile;
+use gh_pr_maker::schema::{OpenedPr, PrFile, PrRecord};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -260,4 +260,108 @@ fn force_push_differing_branch() {
     keys(&mut app, ":push\n");
     assert!(app.popup.is_none());
     assert!(app.message.as_ref().unwrap().0.contains("up to date"));
+}
+
+#[test]
+fn filter_dialog() {
+    let fx = Fixture::new();
+    // PR 1 is not pushed, PR 2 is open and differs from its remote branch, and PR 3 is merged
+    fx.branch("loop", true);
+    common::git(&fx.work, &["checkout", "-q", "loop"]);
+    common::git(&fx.work, &["commit", "-q", "--amend", "-m", "loop 2"]);
+    common::git(&fx.work, &["checkout", "-q", "main"]);
+    fx.branch("done", true);
+    let pr = |n: u64| {
+        Some(OpenedPr { number: n, url: format!("https://github.com/o/r/pull/{n}"), opened_at: None })
+    };
+    let recs = vec![
+        fx.record(),
+        PrRecord {
+            branch: "loop".into(),
+            title: "Tweak loops".into(),
+            head: Some("me:loop".into()),
+            pr: pr(17),
+            ..fx.record()
+        },
+        PrRecord {
+            branch: "done".into(),
+            title: "Finish it".into(),
+            head: Some("me:done".into()),
+            pr: pr(18),
+            ..fx.record()
+        },
+    ];
+    let path = fx.write_records(recs);
+    let mut app = App::new(path.clone(), PrFile::load(&path).unwrap(), fx.tools.clone());
+    wait(&mut app, "the diffs and statuses", |a| {
+        (0..3).all(|i| a.remote_branch(i).is_some())
+            && a.entries[1].status.is_some()
+            && a.entries[2].status.is_some()
+    });
+    assert_eq!(app.visible(), vec![0, 1, 2]);
+
+    keys(&mut app, "/ ");
+    assert!(matches!(app.popup, Some(Popup::Filter { item: FilterItem::Merged })));
+    assert_eq!((app.visible(), app.selected), (vec![2], 2));
+    let screen = render(&mut app);
+    for want in ["[x] Merged", "[ ] Opened", "Pushed but with local diffs", "Showing 1 of 3 PRs"] {
+        assert!(screen.contains(want), "missing {want:?} in\n{screen}");
+    }
+    keys(&mut app, " j ");
+    assert_eq!((app.visible(), app.selected), (vec![1], 1));
+    keys(&mut app, " j ");
+    assert_eq!((app.visible(), app.selected), (vec![0], 0));
+    keys(&mut app, " j ");
+    assert_eq!(app.visible(), vec![1]);
+    keys(&mut app, " ");
+    assert!(!app.filter.is_active());
+
+    // the text matches titles and branches, ignoring case
+    press(&mut app, KeyCode::Tab);
+    keys(&mut app, "FINISH");
+    assert_eq!(app.visible(), vec![2]);
+    ctrl(&mut app, 'u');
+    keys(&mut app, "done");
+    assert_eq!(app.visible(), vec![2]);
+    press(&mut app, KeyCode::Esc);
+    assert!(app.popup.is_none());
+    let screen = render(&mut app);
+    for want in ["PRs 1/1 (of 3)", "filter: \"done\"", "[filtered]", "Finish it"] {
+        assert!(screen.contains(want), "missing {want:?} in\n{screen}");
+    }
+
+    // with nothing matching, no PR is selected
+    keys(&mut app, "/");
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::BackTab);
+    keys(&mut app, "zzz");
+    press(&mut app, KeyCode::Esc);
+    assert!(app.visible().is_empty() && !app.has_selection());
+    keys(&mut app, "a");
+    assert!(app.message.as_ref().unwrap().0.contains("no PR matches the filter"));
+    assert!(app.file.prs.iter().all(|r| !r.approved));
+    let screen = render(&mut app);
+    assert!(screen.contains("No PRs match the filter."), "{screen}");
+
+    // Clear filters is the last item
+    keys(&mut app, "/");
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.filter.is_active());
+    assert_eq!(app.visible(), vec![0, 1, 2]);
+    assert!(app.has_selection());
+
+    // batch keys and :N only reach the PRs that are shown
+    press(&mut app, KeyCode::Up);
+    keys(&mut app, "fix\x1b");
+    assert_eq!((app.visible(), app.selected), (vec![0], 0));
+    keys(&mut app, "F");
+    assert!(app.popup.is_none());
+    keys(&mut app, ":2\n");
+    assert!(app.message.as_ref().unwrap().0.contains("PR 2 is hidden by the filter"));
+    keys(&mut app, ":filter\n");
+    press(&mut app, KeyCode::BackTab);
+    keys(&mut app, " \x1b");
+    keys(&mut app, "F");
+    assert!(matches!(&app.popup, Some(Popup::ConfirmPush(t)) if t.len() == 1 && t[0].0 == 1));
 }

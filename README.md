@@ -53,11 +53,12 @@ Press `?` in the program for the full list.
 | Key | Action |
 |---|---|
 | `j` / `k`, `g` / `G` | Move the selection. |
+| `/` | Filter the list (see below). |
 | `a` or Space | Approve or unapprove the PR. |
 | `o` | Open the selected approved PR. |
-| `O` | Open every approved PR that is not open yet. |
+| `O` | Open every shown approved PR that is not open yet. |
 | `f` | Force push the selected branch if it differs from its remote branch. |
-| `F` | Force push every branch that differs from its remote branch. |
+| `F` | Force push every shown branch that differs from its remote branch. |
 | `e`, `i` or Enter | Edit the body. `t` edits the title. |
 | `l` | Focus the diff. |
 | `D` | Hide or show the diff panel. The editor fills the right side while the diff panel is hidden. |
@@ -89,8 +90,50 @@ In normal mode:
 | `:approve`, `:open`, `:openall` | Same as `a`, `o`, and `O`. |
 | `:push`, `:pushall` | Same as `f` and `F`. |
 | `:diff` | Hide or show the diff panel. |
+| `:filter` | Open the filter dialog. |
 | `:N` | Go to PR number `N`. |
 | `:log`, `:help` | Show the log or the help. |
+
+## FILTERING
+
+Press `/` in the list, or type `:filter`, to open the filter dialog:
+
+```
+┏ Filter ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃  [ ] Merged                            ┃
+┃▸ [x] Opened                            ┃
+┃  [ ] Unpushed                          ┃
+┃  [x] Pushed but with local diffs       ┃
+┃  Text: loop                            ┃
+┃  [ Clear filters ]                     ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+```
+
+| Checkbox | Shows the PRs that |
+|---|---|
+| Merged | are merged on GitHub. |
+| Opened | are open on GitHub, including drafts. |
+| Unpushed | have a branch that does not exist on the push remote. |
+| Pushed but with local diffs | have a local branch that is ahead of or differs from its remote branch. |
+
+The list shows the PRs that match any checked box (or every PR when no box is checked), and whose title or branch
+contains the text, ignoring case. A PR whose GitHub status or remote branch has not loaded yet does not match any
+checkbox. The list updates as you change the filter.
+
+Tab, Shift-Tab, the arrow keys, and `j`/`k` move between the items (`j` and `k` are typed in the text box).
+Space or Enter toggles a checkbox. Enter on `Clear filters` clears the filter and shows every PR. Esc, or Enter in
+the text box, closes the dialog.
+
+While a filter is active, the bottom of the list shows the filter, and the following rules apply:
+
+- `j`/`k`/`g`/`G` only move between the PRs that are shown.
+- `O`, `F`, `:openall`, and `:pushall` only act on the PRs that are shown.
+- `:N` refuses a PR that the filter hides.
+- The selected PR stays in the list after it stops matching the filter, for example when you edit its title,
+  until you select another PR or change the filter.
+- When no PR matches the filter, no PR is selected, and the keys that act on one PR are disabled.
+
+The filter is not saved, and saving, reloading, and status refreshes still cover every PR.
 
 ## FORCE PUSHING
 

@@ -29,7 +29,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// The fake `gh` writes its arguments to `gh.log` and the body of `pr create` to `body.txt`.
-/// `pr list` prints `list.json` if it exists.
+/// `pr list` prints `list.json` if it exists. `pr view` reports PR 18 as merged and other PRs as open.
 const FAKE_GH: &str = r#"#!/bin/sh
 D="$(dirname "$0")"
 echo "$*" >> "$D/gh.log"
@@ -40,6 +40,7 @@ case "$1 $2" in
   "pr view")
     case "$*" in
       *--web*) ;;
+      *pull/18*) echo '{"number":18,"url":"https://github.com/o/r/pull/18","state":"MERGED","isDraft":false,"statusCheckRollup":[]}' ;;
       *) echo '{"number":17,"url":"https://github.com/o/r/pull/17","state":"OPEN","isDraft":false,"reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]}' ;;
     esac ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;
@@ -88,8 +89,12 @@ impl Fixture {
 
     /// Write a PR file with one record next to the repositories and return its path.
     pub fn write_file(&self, rec: PrRecord) -> PathBuf {
+        self.write_records(vec![rec])
+    }
+
+    pub fn write_records(&self, prs: Vec<PrRecord>) -> PathBuf {
         let path = self.tmp.path().join("prs.json");
-        let file = PrFile { version: 1, prs: vec![rec], extra: Default::default() };
+        let file = PrFile { version: 1, prs, extra: Default::default() };
         file.save(&path).unwrap();
         path
     }
@@ -101,6 +106,18 @@ impl Fixture {
     /// The commit of a branch in the work repository or the remote.
     pub fn sha(dir: &Path, rev: &str) -> String {
         git(dir, &["rev-parse", rev]).trim().to_string()
+    }
+
+    /// Create a branch off `main` with one commit, and push it if `push` is true.
+    pub fn branch(&self, name: &str, push: bool) {
+        git(&self.work, &["checkout", "-q", "-b", name, "main"]);
+        fs::write(self.work.join(format!("{name}.txt")), "x\n").unwrap();
+        git(&self.work, &["add", "."]);
+        git(&self.work, &["commit", "-q", "-m", name]);
+        git(&self.work, &["checkout", "-q", "main"]);
+        if push {
+            git(&self.work, &["push", "-q", "origin", name]);
+        }
     }
 
     /// Push `fix` to the remote, then replace the local `fix` with a different commit.

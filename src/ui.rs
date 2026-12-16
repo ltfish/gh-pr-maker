@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Busy, DiffSlot, Focus, Popup};
+use crate::app::{App, Busy, DiffSlot, FilterItem, Focus, Popup};
 use crate::gh::PrView;
 use crate::ops::{RemoteBranch, RemoteState};
 
@@ -24,6 +24,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_list(f, app, left);
     if app.entries.is_empty() {
         let p = Paragraph::new("The file has no PR records.").block(pane("Diff", false));
+        f.render_widget(p, right);
+    } else if !app.has_selection() {
+        let p = Paragraph::new("No PR is selected. Press / to change the filter.").block(pane("Diff", false));
         f.render_widget(p, right);
     } else {
         if app.show_diff {
@@ -79,8 +82,10 @@ fn status_spans(view: &PrView) -> Vec<Span<'static>> {
 
 fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     let width = area.width.saturating_sub(4) as usize;
-    let items: Vec<ListItem> = (0..app.entries.len())
-        .map(|idx| {
+    let rows = app.visible();
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|&idx| {
             let rec = app.record(idx);
             let e = &app.entries[idx];
             let mark = if rec.approved {
@@ -128,12 +133,33 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         .collect();
     let approved = app.file.prs.iter().filter(|r| r.approved).count();
     let opened = app.file.prs.iter().filter(|r| r.pr.is_some()).count();
-    let title =
-        format!("PRs {}/{} · approved {approved} · opened {opened}", app.selected + 1, app.entries.len());
+    let pos = rows.iter().position(|&i| i == app.selected && app.has_selection());
+    let pos_text = pos.map_or("-".to_string(), |p| (p + 1).to_string());
+    let title = if app.filter.is_active() {
+        format!(
+            "PRs {pos_text}/{} (of {}) · approved {approved} · opened {opened}",
+            rows.len(),
+            app.entries.len()
+        )
+    } else {
+        format!("PRs {pos_text}/{} · approved {approved} · opened {opened}", app.entries.len())
+    };
+    let mut block = pane(&title, app.focus == Focus::List);
+    if app.filter.is_active() {
+        block = block.title_bottom(
+            Line::styled(format!(" filter: {} ", app.filter.describe()), Style::new().fg(Color::Yellow))
+                .left_aligned(),
+        );
+    }
+    if rows.is_empty() && !app.entries.is_empty() {
+        let p = Paragraph::new("No PRs match the filter.").dark_gray().block(block);
+        f.render_widget(p, area);
+        return;
+    }
     let list = List::new(items)
-        .block(pane(&title, app.focus == Focus::List))
+        .block(block)
         .highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD));
-    let mut state = ListState::default().with_selected((!app.entries.is_empty()).then_some(app.selected));
+    let mut state = ListState::default().with_selected(pos);
     f.render_stateful_widget(list, area, &mut state);
 }
 
@@ -313,7 +339,7 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
     }
     let hints = match app.focus {
         Focus::List => {
-            "j/k move · a approve · o open · O open all · f push · e edit · D diff · r refresh · b browser · w save · L log · ? help · q quit"
+            "j/k move · / filter · a approve · o open · O open all · f push · e edit · D diff · r refresh · b browser · w save · L log · ? help · q quit"
         }
         Focus::Diff => "j/k scroll · ^d/^u half page · ]f/[f file · D hide · h back · ? help",
         Focus::Title | Focus::Body => {
@@ -330,6 +356,9 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
     }
     if !app.show_diff {
         spans.push(Span::styled("[diff hidden] ", Style::new().fg(Color::DarkGray)));
+    }
+    if app.filter.is_active() {
+        spans.push(Span::styled("[filtered] ", Style::new().fg(Color::Yellow)));
     }
     match &app.message {
         Some((msg, is_err)) => {
@@ -361,11 +390,12 @@ fn centered(area: Rect, w_pct: u16, h_pct: u16) -> Rect {
 pub const HELP: &str = "\
 List
   j/k, g/G        move the selection
+  /               filter the list by PR kind, title and branch
   a or Space      approve or unapprove the PR
   o               open the selected approved PR (push, then gh pr create)
-  O               open every approved PR that is not open yet
+  O               open every shown approved PR that is not open yet
   f               force push the branch if it differs from the remote branch
-  F               force push every branch that differs from its remote branch
+  F               force push every shown branch that differs from its remote branch
   e, i or Enter   edit the body; t edits the title
   l               focus the diff
   D               hide or show the diff panel
@@ -393,7 +423,12 @@ Editor (vim keys from edtui)
 Commands (type : anywhere)
   :w  :wq  :x  :q  :q!  :e! (revert this PR's edits)
   :approve  :open  :openall  :push  :pushall  :log  :<n> (go to PR n)
-  :diff (hide or show the diff panel)";
+  :diff (hide or show the diff panel)  :filter (open the filter dialog)
+
+Filter dialog
+  Tab/S-Tab, j/k, arrows   move between items (j/k type in the text box)
+  Space or Enter           toggle a checkbox, or clear the filter on the button
+  Esc, or Enter in the text box   close the dialog";
 
 fn draw_popup(f: &mut Frame, app: &mut App) {
     let Some(popup) = &app.popup else { return };
@@ -463,6 +498,48 @@ fn draw_popup(f: &mut Frame, app: &mut App) {
             let r = centered(area, 70, 50);
             f.render_widget(Clear, r);
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(pane("Confirm", true)), r);
+        }
+        Popup::Filter { item } => {
+            let item = *item;
+            let f_ = &app.filter;
+            let cursor = |it: FilterItem| if it == item { "▸ " } else { "  " };
+            let style = |it: FilterItem| {
+                if it == item { Style::new().fg(Color::Cyan).bold() } else { Style::new() }
+            };
+            let check = |it: FilterItem, on: bool, label: &str| {
+                let mark = if on { "[x]" } else { "[ ]" };
+                Line::styled(format!("{}{mark} {label}", cursor(it)), style(it))
+            };
+            let text_cursor = if item == FilterItem::Text { "▏" } else { "" };
+            let shown = app.visible().len();
+            let lines = vec![
+                check(FilterItem::Merged, f_.merged, "Merged"),
+                check(FilterItem::Opened, f_.opened, "Opened"),
+                check(FilterItem::Unpushed, f_.unpushed, "Unpushed"),
+                check(FilterItem::LocalDiffs, f_.local_diffs, "Pushed but with local diffs"),
+                Line::styled(
+                    format!("{}Text: {}{text_cursor}", cursor(FilterItem::Text), f_.text),
+                    style(FilterItem::Text),
+                ),
+                Line::styled(
+                    format!("{}[ Clear filters ]", cursor(FilterItem::Clear)),
+                    style(FilterItem::Clear),
+                ),
+                Line::raw(""),
+                Line::styled(
+                    format!("Showing {shown} of {} PRs", app.entries.len()),
+                    Style::new().fg(Color::DarkGray),
+                ),
+                Line::styled(
+                    "Tab/j/k move · Space toggle · Enter/Esc close",
+                    Style::new().fg(Color::DarkGray),
+                ),
+            ];
+            let w = 50.min(area.width);
+            let h = (lines.len() as u16 + 2).min(area.height);
+            let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+            f.render_widget(Clear, r);
+            f.render_widget(Paragraph::new(lines).block(pane("Filter", true)), r);
         }
         Popup::Quit => {
             let r = centered(area, 50, 20);

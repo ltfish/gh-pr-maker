@@ -12,7 +12,7 @@ use edtui::{EditorEventHandler, EditorMode, EditorState, Lines};
 use crate::cmd::Tools;
 use crate::diff::DiffView;
 use crate::gh::{ListedPr, PrView};
-use crate::ops::{DiffInfo, OpenOutcome, PushOutcome, RemoteBranch};
+use crate::ops::{DiffInfo, OpenOutcome, PushOutcome, RemoteBranch, RemoteState};
 use crate::schema::{PrFile, PrRecord};
 use crate::worker::{Job, Msg, Pool};
 
@@ -85,6 +85,73 @@ pub struct Entry {
     pub busy: Option<Busy>,
 }
 
+/// The filter of the PR list. A PR is shown if it has one of the checked kinds, or if no kind is checked,
+/// and if its title or branch contains `text`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub merged: bool,
+    pub opened: bool,
+    pub unpushed: bool,
+    pub local_diffs: bool,
+    pub text: String,
+}
+
+impl Filter {
+    pub fn is_active(&self) -> bool {
+        self.any_kind() || !self.text.is_empty()
+    }
+
+    fn any_kind(&self) -> bool {
+        self.merged || self.opened || self.unpushed || self.local_diffs
+    }
+
+    /// A short summary, such as `opened, "loop"`.
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = [
+            (self.merged, "merged"),
+            (self.opened, "opened"),
+            (self.unpushed, "unpushed"),
+            (self.local_diffs, "pushed with local diffs"),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| name.to_string())
+        .collect();
+        if !self.text.is_empty() {
+            parts.push(format!("{:?}", self.text));
+        }
+        parts.join(", ")
+    }
+}
+
+/// The items of the filter dialog, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterItem {
+    Merged,
+    Opened,
+    Unpushed,
+    LocalDiffs,
+    Text,
+    Clear,
+}
+
+impl FilterItem {
+    pub const ALL: [FilterItem; 6] = [
+        FilterItem::Merged,
+        FilterItem::Opened,
+        FilterItem::Unpushed,
+        FilterItem::LocalDiffs,
+        FilterItem::Text,
+        FilterItem::Clear,
+    ];
+
+    fn step(self, forward: bool) -> FilterItem {
+        let n = Self::ALL.len();
+        let i = Self::ALL.iter().position(|&it| it == self).unwrap_or(0);
+        Self::ALL[if forward { (i + 1) % n } else { (i + n - 1) % n }]
+    }
+}
+
 pub enum Popup {
     ConfirmOpen(Vec<usize>),
     /// The records to force push, each with the remote commit that the push replaces.
@@ -95,6 +162,9 @@ pub enum Popup {
     },
     Help {
         scroll: usize,
+    },
+    Filter {
+        item: FilterItem,
     },
 }
 
@@ -116,6 +186,9 @@ pub struct App {
     /// The height of the diff text area in the last frame.
     pub diff_height: usize,
     pub show_diff: bool,
+    pub filter: Filter,
+    /// Whether no PR is selected because no PR matches the filter.
+    no_selection: bool,
     editor_events: EditorEventHandler,
     /// One clipboard shared by every editor.
     clipboard: Clipboard,
@@ -179,6 +252,8 @@ impl App {
             quit: false,
             diff_height: 20,
             show_diff: true,
+            filter: Filter::default(),
+            no_selection: false,
             editor_events: EditorEventHandler::default(),
             clipboard,
             pending_ctrl_w: false,
@@ -302,6 +377,88 @@ impl App {
         self.info(format!("{msg} {}", self.file.prs[idx].key()));
     }
 
+    /// The state of the PR of a record on GitHub, from the loaded status or from the PR with the same head.
+    fn pr_state(&self, idx: usize) -> Option<&str> {
+        let e = &self.entries[idx];
+        match (&e.status, &e.existing) {
+            (Some(view), _) => Some(&view.state),
+            (None, Some(ex)) => Some(&ex.state),
+            (None, None) => None,
+        }
+    }
+
+    pub fn matches_filter(&self, idx: usize) -> bool {
+        let f = &self.filter;
+        if f.any_kind() {
+            let state = self.pr_state(idx);
+            let remote = self.remote_branch(idx).map(RemoteBranch::state);
+            let kind = (f.merged && state == Some("MERGED"))
+                || (f.opened && state == Some("OPEN"))
+                || (f.unpushed && remote == Some(RemoteState::NotPushed))
+                || (f.local_diffs && matches!(remote, Some(RemoteState::Ahead | RemoteState::Differs)));
+            if !kind {
+                return false;
+            }
+        }
+        if f.text.is_empty() {
+            return true;
+        }
+        let text = f.text.to_lowercase();
+        editor_text(&self.entries[idx].title).to_lowercase().contains(&text)
+            || self.file.prs[idx].branch.to_lowercase().contains(&text)
+    }
+
+    /// The records shown in the list. The selected record stays shown after it stops matching the filter,
+    /// until the selection moves away from it or the filter changes.
+    pub fn visible(&self) -> Vec<usize> {
+        (0..self.entries.len())
+            .filter(|&i| self.matches_filter(i) || (i == self.selected && !self.no_selection))
+            .collect()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        !self.no_selection && !self.entries.is_empty()
+    }
+
+    /// Report an error and return false if no PR is selected.
+    fn require_selection(&mut self) -> bool {
+        if !self.has_selection() {
+            self.error("no PR matches the filter");
+        }
+        self.has_selection()
+    }
+
+    /// Select the first matching record if the selected record does not match the new filter.
+    fn apply_filter(&mut self) {
+        if self.entries.is_empty() || self.matches_filter(self.selected) {
+            self.no_selection = false;
+            return;
+        }
+        match (0..self.entries.len()).find(|&i| self.matches_filter(i)) {
+            Some(i) => {
+                self.selected = i;
+                self.no_selection = false;
+            }
+            None => {
+                self.no_selection = true;
+                self.focus = Focus::List;
+            }
+        }
+    }
+
+    /// Move the selection within the rows of the list.
+    fn move_selection(&mut self, to: Move) {
+        let rows = self.visible();
+        let Some(&last) = rows.last() else { return };
+        let pos = rows.iter().position(|&i| i == self.selected).unwrap_or(0);
+        self.selected = match to {
+            Move::Next => rows[(pos + 1).min(rows.len() - 1)],
+            Move::Prev => rows[pos.saturating_sub(1)],
+            Move::First => rows[0],
+            Move::Last => last,
+        };
+    }
+
     fn can_open(&self, idx: usize) -> bool {
         self.file.prs[idx].pr.is_none() && self.entries[idx].busy.is_none()
     }
@@ -342,7 +499,7 @@ impl App {
 
     fn request_push_all(&mut self) {
         let todo: Vec<(usize, String)> =
-            (0..self.entries.len()).filter_map(|i| self.push_target(i).map(|sha| (i, sha))).collect();
+            self.visible().into_iter().filter_map(|i| self.push_target(i).map(|sha| (i, sha))).collect();
         if todo.is_empty() {
             self.error("no branches differ from their remote branches");
         } else {
@@ -373,7 +530,7 @@ impl App {
 
     fn request_open_all(&mut self) {
         let todo: Vec<usize> =
-            (0..self.entries.len()).filter(|&i| self.file.prs[i].approved && self.can_open(i)).collect();
+            self.visible().into_iter().filter(|&i| self.file.prs[i].approved && self.can_open(i)).collect();
         if todo.is_empty() {
             self.error("no approved PRs left to open");
         } else {
@@ -506,6 +663,9 @@ impl App {
     /// Periodic work. The main loop calls this between events.
     pub fn tick(&mut self) {
         self.drain_messages();
+        if self.no_selection {
+            self.apply_filter();
+        }
         if self.last_refresh.elapsed() >= STATUS_REFRESH_INTERVAL {
             self.last_refresh = Instant::now();
             for idx in 0..self.entries.len() {
@@ -593,6 +753,7 @@ impl App {
                 KeyCode::Char('d') | KeyCode::Char('n') => self.quit = true,
                 _ => {}
             },
+            Popup::Filter { item } => self.on_filter_key(key, item),
             Popup::Log { scroll } | Popup::Help { scroll } => {
                 let is_log = matches!(popup, Popup::Log { .. });
                 let scroll = match key.code {
@@ -607,6 +768,40 @@ impl App {
                 self.popup = Some(if is_log { Popup::Log { scroll } } else { Popup::Help { scroll } });
             }
         }
+    }
+
+    fn on_filter_key(&mut self, key: KeyEvent, item: FilterItem) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let mut item = item;
+        match (item, key.code) {
+            (_, KeyCode::Esc) => return,
+            (_, KeyCode::Tab | KeyCode::Down) => item = item.step(true),
+            (_, KeyCode::BackTab | KeyCode::Up) => item = item.step(false),
+            (FilterItem::Text, KeyCode::Enter) => return,
+            (FilterItem::Text, KeyCode::Backspace) => {
+                self.filter.text.pop();
+            }
+            (FilterItem::Text, KeyCode::Char('u')) if ctrl => self.filter.text.clear(),
+            (FilterItem::Text, KeyCode::Char(c)) if !ctrl => self.filter.text.push(c),
+            (_, KeyCode::Char('j')) => item = item.step(true),
+            (_, KeyCode::Char('k')) => item = item.step(false),
+            (_, KeyCode::Char('q')) => return,
+            (FilterItem::Clear, KeyCode::Enter | KeyCode::Char(' ')) => self.filter = Filter::default(),
+            (_, KeyCode::Enter | KeyCode::Char(' ')) => {
+                let f = &mut self.filter;
+                let flag = match item {
+                    FilterItem::Merged => &mut f.merged,
+                    FilterItem::Opened => &mut f.opened,
+                    FilterItem::Unpushed => &mut f.unpushed,
+                    FilterItem::LocalDiffs => &mut f.local_diffs,
+                    FilterItem::Text | FilterItem::Clear => unreachable!(),
+                };
+                *flag = !*flag;
+            }
+            _ => {}
+        }
+        self.apply_filter();
+        self.popup = Some(Popup::Filter { item });
     }
 
     fn on_cmdline_key(&mut self, key: KeyEvent) {
@@ -649,17 +844,25 @@ impl App {
                 }
             }
             "q!" | "qa!" => self.quit = true,
+            "e!" | "approve" | "open" | "push" if !self.require_selection() => {}
             "e!" => self.revert_selected(),
             "approve" => self.toggle_approved(),
             "open" => self.request_open_selected(),
             "openall" => self.request_open_all(),
             "push" => self.request_push_selected(),
             "pushall" => self.request_push_all(),
+            "filter" => self.popup = Some(Popup::Filter { item: FilterItem::Merged }),
             "log" => self.popup = Some(Popup::Log { scroll: usize::MAX }),
             "diff" => self.toggle_diff(),
             "help" | "h" => self.popup = Some(Popup::Help { scroll: 0 }),
             _ => match cmd.parse::<usize>() {
-                Ok(n) if n >= 1 && n <= self.entries.len() => self.select(n - 1),
+                Ok(n) if n >= 1 && n <= self.entries.len() && !self.matches_filter(n - 1) => {
+                    self.error(format!("PR {n} is hidden by the filter"))
+                }
+                Ok(n) if n >= 1 && n <= self.entries.len() => {
+                    self.selected = n - 1;
+                    self.no_selection = false;
+                }
                 _ => self.error(format!("unknown command :{cmd}")),
             },
         }
@@ -687,22 +890,25 @@ impl App {
         }
     }
 
-    fn select(&mut self, idx: usize) {
-        if idx < self.entries.len() {
-            self.selected = idx;
-        }
-    }
-
     fn on_list_key(&mut self, key: KeyEvent) {
-        if self.on_diff_nav_key(key, true) {
+        if !self.has_selection() {
+            // Without a selected PR, we only handle the keys that do not act on one PR
+            let global =
+                matches!(key.code, KeyCode::Char('/' | ':' | '?' | 'L' | 'q' | 'w' | 'R' | 'D' | 'O' | 'F'));
+            if !global && !is_ctrl(&key, 'c') {
+                self.require_selection();
+                return;
+            }
+        } else if self.on_diff_nav_key(key, true) {
             return;
         }
         let n = self.entries.len();
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => self.select((self.selected + 1).min(n - 1)),
-            KeyCode::Char('k') | KeyCode::Up => self.select(self.selected.saturating_sub(1)),
-            KeyCode::Char('g') | KeyCode::Home => self.select(0),
-            KeyCode::Char('G') | KeyCode::End => self.select(n - 1),
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(Move::Next),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(Move::Prev),
+            KeyCode::Char('g') | KeyCode::Home => self.move_selection(Move::First),
+            KeyCode::Char('G') | KeyCode::End => self.move_selection(Move::Last),
+            KeyCode::Char('/') => self.popup = Some(Popup::Filter { item: FilterItem::Merged }),
             KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('e') => self.focus = Focus::Body,
             KeyCode::Char('t') => self.focus = Focus::Title,
             KeyCode::Char('l') | KeyCode::Right if self.show_diff => self.focus = Focus::Diff,
@@ -898,6 +1104,14 @@ impl App {
         };
         self.editor_events.on_key_event(key, state);
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Move {
+    Next,
+    Prev,
+    First,
+    Last,
 }
 
 fn is_ctrl(key: &KeyEvent, c: char) -> bool {
