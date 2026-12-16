@@ -216,7 +216,7 @@ pub fn open_pr(
                     return Ok(OpenOutcome::Linked(OpenedPr {
                         number: p.number,
                         url: p.url.clone(),
-                        opened_at: None,
+                        ..Default::default()
                     }));
                 }
             }
@@ -263,11 +263,7 @@ pub fn open_pr(
     log(format!("$ {create_display}"));
     let (number, url) = gh::create_pr(tools, &create)?;
     log(format!("created PR #{number}: {url}"));
-    Ok(OpenOutcome::Created(OpenedPr {
-        number,
-        url,
-        opened_at: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-    }))
+    Ok(OpenOutcome::Created(OpenedPr { number, url, opened_at: Some(crate::schema::now()), merged_at: None }))
 }
 
 fn push_display(tools: &Tools, rec: &PrRecord, r: &Resolved, expect: Option<&str>) -> String {

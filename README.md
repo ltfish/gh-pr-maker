@@ -40,7 +40,8 @@ Set `GH_PR_MAKER_GH` or `GH_PR_MAKER_GIT` to use a different `gh` or `git` binar
 The left pane lists the PRs. `✓` marks an approved PR and `*` marks unsaved edits. The second line shows the PR
 state, failing (`✗`) and pending (`●`) checks, and the review decision, followed by `↑N` when the local branch
 has `N` new commits to push, or `± differs` when the local branch differs from the remote branch.
-gh-pr-maker refreshes the status every 60 seconds.
+gh-pr-maker refreshes the status every 60 seconds, except for merged PRs, which gh-pr-maker marks in the JSON file
+with `pr.merged_at` and does not fetch again (see [SCHEMA.md](SCHEMA.md)).
 
 The diff panel shows the state of the remote branch, such as `origin/fix: up to date at 1a2b3c4`.
 

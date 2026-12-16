@@ -13,7 +13,7 @@ use crate::cmd::Tools;
 use crate::diff::DiffView;
 use crate::gh::{ListedPr, PrView};
 use crate::ops::{DiffInfo, OpenOutcome, PushOutcome, RemoteBranch, RemoteState};
-use crate::schema::{PrFile, PrRecord};
+use crate::schema::{OpenedPr, PrFile, PrRecord};
 use crate::worker::{Job, Msg, Pool};
 
 pub const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -305,12 +305,51 @@ impl App {
     }
 
     fn refresh_status(&mut self, idx: usize) {
+        if self.is_merged(idx) {
+            return;
+        }
         let Some(url) = self.pr_url(idx).map(str::to_string) else { return };
         if self.entries[idx].status_loading {
             return;
         }
         self.entries[idx].status_loading = true;
         self.pool.submit(Job::Status { idx, url });
+    }
+
+    /// Whether the record links to a PR that is marked as merged.
+    pub fn is_merged(&self, idx: usize) -> bool {
+        self.file.prs[idx].pr.as_ref().is_some_and(OpenedPr::is_merged)
+    }
+
+    /// Mark the PR of a record as merged, and link the PR first if the record does not have one.
+    fn mark_merged(&mut self, idx: usize, number: u64, url: String, merged_at: Option<String>) {
+        let merged_at = Some(merged_at.filter(|t| !t.is_empty()).unwrap_or_else(crate::schema::now));
+        let pr = match &self.file.prs[idx].pr {
+            Some(pr) => OpenedPr { merged_at, ..pr.clone() },
+            None => OpenedPr { number, url, opened_at: None, merged_at },
+        };
+        let number = pr.number;
+        self.entries[idx].existing = None;
+        if self.write_pr(idx, pr) {
+            self.info(format!("{}: PR #{number} is merged", self.file.prs[idx].key()));
+        }
+    }
+
+    /// Write the `pr` field of a record to the file. Other unsaved edits stay unsaved.
+    fn write_pr(&mut self, idx: usize, pr: OpenedPr) -> bool {
+        self.file.prs[idx].pr = Some(pr.clone());
+        let mut on_disk = self.saved.clone();
+        on_disk.prs[idx].pr = Some(pr);
+        match on_disk.save(&self.path) {
+            Ok(()) => {
+                self.saved = on_disk;
+                true
+            }
+            Err(e) => {
+                self.error(format!("save failed: {e:#}"));
+                false
+            }
+        }
     }
 
     /// Copy the editor contents into the records.
@@ -379,6 +418,9 @@ impl App {
 
     /// The state of the PR of a record on GitHub, from the loaded status or from the PR with the same head.
     fn pr_state(&self, idx: usize) -> Option<&str> {
+        if self.is_merged(idx) {
+            return Some("MERGED");
+        }
         let e = &self.entries[idx];
         match (&e.status, &e.existing) {
             (Some(view), _) => Some(&view.state),
@@ -596,7 +638,11 @@ impl App {
                         e.existing_err = loaded.existing_err;
                         let had_existing = e.existing.is_some();
                         e.existing = loaded.existing;
-                        if !had_existing && e.existing.is_some() {
+                        if let Some(ex) = e.existing.clone().filter(|ex| ex.state == "MERGED")
+                            && self.file.prs[idx].pr.is_none()
+                        {
+                            self.mark_merged(idx, ex.number, ex.url, ex.merged_at);
+                        } else if !had_existing && e.existing.is_some() {
                             self.refresh_status(idx);
                         }
                     }
@@ -608,8 +654,15 @@ impl App {
                 e.status_loading = false;
                 match result {
                     Ok(view) => {
+                        let merged = (view.state == "MERGED")
+                            .then(|| (view.number, view.url.clone(), view.merged_at.clone()));
                         e.status = Some(view);
                         e.status_err = None;
+                        if let Some((number, url, merged_at)) = merged
+                            && !self.is_merged(idx)
+                        {
+                            self.mark_merged(idx, number, url, merged_at);
+                        }
                     }
                     Err(err) => e.status_err = Some(err),
                 }

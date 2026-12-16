@@ -57,12 +57,26 @@ pub struct PrRecord {
     pub abs_dir: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenedPr {
     pub number: u64,
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opened_at: Option<String>,
+    /// When the PR was merged. We do not fetch the status of merged PRs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<String>,
+}
+
+impl OpenedPr {
+    pub fn is_merged(&self) -> bool {
+        self.merged_at.is_some()
+    }
+}
+
+/// The current time as an RFC 3339 timestamp.
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 fn is_false(b: &bool) -> bool {
@@ -201,7 +215,7 @@ mod tests {
         assert!(v["prs"][0].get("labels").is_none());
 
         file.prs[0].approved = true;
-        file.prs[0].pr = Some(OpenedPr { number: 7, url: "u".into(), opened_at: None });
+        file.prs[0].pr = Some(OpenedPr { number: 7, url: "u".into(), ..Default::default() });
         file.save(&path).unwrap();
         let again = PrFile::load(&path).unwrap();
         assert!(again.prs[0].approved);

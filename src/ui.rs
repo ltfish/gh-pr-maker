@@ -105,6 +105,9 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             }
             match (&rec.pr, &e.status, &e.existing) {
                 (Some(_), Some(view), _) => line2.extend(status_spans(view)),
+                (Some(pr), None, _) if pr.is_merged() => {
+                    line2.push(Span::styled(format!("#{} MERGED", pr.number), state_style("MERGED", false)))
+                }
                 (Some(pr), None, _) => {
                     line2.push(Span::styled(format!("#{}", pr.number), Style::new().fg(Color::Green)))
                 }
@@ -205,7 +208,13 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         head.push(Line::from(spans));
         head.push(Line::styled(view.url.clone(), Style::new().fg(Color::Blue).underlined()));
     } else if let Some(pr) = &rec.pr {
-        head.push(Line::styled(format!("PR #{} {}", pr.number, pr.url), Style::new().fg(Color::Green)));
+        head.push(match &pr.merged_at {
+            Some(at) => Line::styled(
+                format!("PR #{} merged {} {}", pr.number, at.get(..10).unwrap_or(at), pr.url),
+                state_style("MERGED", false),
+            ),
+            None => Line::styled(format!("PR #{} {}", pr.number, pr.url), Style::new().fg(Color::Green)),
+        });
     }
     if let Some(err) = e.status_err.as_ref().or(e.existing_err.as_ref()) {
         head.push(Line::styled(format!("GitHub: {err}"), Style::new().fg(Color::Red)));

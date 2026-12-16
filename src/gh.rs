@@ -29,6 +29,8 @@ pub struct ListedPr {
     pub state: String,
     #[serde(rename = "headRepositoryOwner")]
     pub head_owner: Option<Login>,
+    #[serde(default, rename = "mergedAt")]
+    pub merged_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -50,7 +52,7 @@ pub fn find_prs(tools: &Tools, repo: &str, head_branch: &str, head_owner: &str) 
             "--state",
             "all",
             "--json",
-            "number,url,state,headRepositoryOwner",
+            "number,url,state,headRepositoryOwner,mergedAt",
         ],
         None,
     )?;
@@ -142,6 +144,8 @@ pub struct PrView {
     pub mergeable: Option<String>,
     #[serde(default)]
     pub status_check_rollup: Option<Vec<Check>>,
+    #[serde(default)]
+    pub merged_at: Option<String>,
 }
 
 /// A check run of GitHub Actions and other apps, or a commit status.
@@ -198,7 +202,13 @@ impl PrView {
 pub fn pr_view(tools: &Tools, url: &str) -> Result<PrView> {
     let out = gh(
         tools,
-        &["pr", "view", url, "--json", "number,url,state,isDraft,reviewDecision,mergeable,statusCheckRollup"],
+        &[
+            "pr",
+            "view",
+            url,
+            "--json",
+            "number,url,state,isDraft,reviewDecision,mergeable,statusCheckRollup,mergedAt",
+        ],
         None,
     )?;
     parse_pr_view(&out)

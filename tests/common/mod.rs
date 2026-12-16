@@ -40,7 +40,7 @@ case "$1 $2" in
   "pr view")
     case "$*" in
       *--web*) ;;
-      *pull/18*) echo '{"number":18,"url":"https://github.com/o/r/pull/18","state":"MERGED","isDraft":false,"statusCheckRollup":[]}' ;;
+      *pull/18*) echo '{"number":18,"url":"https://github.com/o/r/pull/18","state":"MERGED","isDraft":false,"statusCheckRollup":[],"mergedAt":"2026-12-15T08:12:03Z"}' ;;
       *) echo '{"number":17,"url":"https://github.com/o/r/pull/17","state":"OPEN","isDraft":false,"reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]}' ;;
     esac ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;

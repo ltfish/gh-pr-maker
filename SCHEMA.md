@@ -75,9 +75,24 @@ gh-pr-maker keeps any other record field and writes it back unchanged.
 | Field | Type | Description |
 |---|---|---|
 | `approved` | boolean | You approved this PR for opening. Omitted when `false`. |
-| `pr` | object | The opened PR: `number`, `url`, and `opened_at` (an RFC 3339 timestamp, absent for a linked PR). |
+| `pr` | object | The opened PR: `number`, `url`, `opened_at` (an RFC 3339 timestamp, absent for a linked PR), and `merged_at` (see below). |
 
 You may set `approved` by hand. Do not remove `pr` unless you want gh-pr-maker to open the PR again.
+
+*Merged PRs*. When GitHub reports that the PR of a record is merged, gh-pr-maker writes the merge time from
+GitHub into `pr.merged_at` (an RFC 3339 timestamp) and saves the file right away. Other unsaved edits stay
+unsaved. If the record does not have `pr` but GitHub has a merged PR for the same head, gh-pr-maker writes that PR
+into `pr` with `merged_at`. gh-pr-maker does not fetch the status of a PR with `merged_at` again. Remove
+`merged_at` to fetch the status again.
+
+```json
+"pr": {
+  "number": 18,
+  "url": "https://github.com/angr/angr/pull/18",
+  "opened_at": "2026-12-14T09:53:00Z",
+  "merged_at": "2026-12-15T08:12:03Z"
+}
+```
 
 ## DEFAULTS
 

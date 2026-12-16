@@ -272,7 +272,7 @@ fn filter_dialog() {
     common::git(&fx.work, &["checkout", "-q", "main"]);
     fx.branch("done", true);
     let pr = |n: u64| {
-        Some(OpenedPr { number: n, url: format!("https://github.com/o/r/pull/{n}"), opened_at: None })
+        Some(OpenedPr { number: n, url: format!("https://github.com/o/r/pull/{n}"), ..Default::default() })
     };
     let recs = vec![
         fx.record(),
@@ -364,4 +364,54 @@ fn filter_dialog() {
     keys(&mut app, " \x1b");
     keys(&mut app, "F");
     assert!(matches!(&app.popup, Some(Popup::ConfirmPush(t)) if t.len() == 1 && t[0].0 == 1));
+}
+
+#[test]
+fn merged_prs_are_marked_and_not_refetched() {
+    let fx = Fixture::new();
+    // PR 1 links PR 18, which is merged. PR 2 does not link a PR, but GitHub has merged PR 19 for its head.
+    fx.branch("done", true);
+    std::fs::write(
+        fx.tmp.path().join("list.json"),
+        r#"[{"number":19,"url":"https://github.com/o/r/pull/19","state":"MERGED","mergedAt":"2026-12-14T01:02:03Z","headRepositoryOwner":{"login":"me"}}]"#,
+    )
+    .unwrap();
+    let pr18 = OpenedPr { number: 18, url: "https://github.com/o/r/pull/18".into(), ..Default::default() };
+    let recs = vec![
+        PrRecord {
+            branch: "done".into(),
+            title: "Finish it".into(),
+            head: Some("me:done".into()),
+            pr: Some(pr18),
+            ..fx.record()
+        },
+        fx.record(),
+    ];
+    let path = fx.write_records(recs);
+    let mut app = App::new(path.clone(), PrFile::load(&path).unwrap(), fx.tools.clone());
+    // an unsaved edit must not be written with the merge marks
+    keys(&mut app, "tA more\x1b\x1b");
+    wait(&mut app, "the merge marks", |a| a.is_merged(0) && a.is_merged(1));
+    assert!(app.is_dirty());
+
+    let saved = PrFile::load(&path).unwrap();
+    assert_eq!(saved.prs[0].title, "Finish it");
+    assert_eq!(saved.prs[0].pr.as_ref().unwrap().merged_at.as_deref(), Some("2026-12-15T08:12:03Z"));
+    let linked = saved.prs[1].pr.as_ref().unwrap();
+    assert_eq!((linked.number, linked.merged_at.as_deref()), (19, Some("2026-12-14T01:02:03Z")));
+
+    // neither a refresh nor a restart fetches the status of merged PRs
+    let views = fx.gh_log().matches("pr view").count();
+    keys(&mut app, "R");
+    wait(&mut app, "the reload", |a| (0..2).all(|i| matches!(a.entries[i].diff, DiffSlot::Ready(..))));
+    keys(&mut app, ":q!\n");
+    let mut app = App::new(path.clone(), PrFile::load(&path).unwrap(), fx.tools.clone());
+    wait(&mut app, "the diffs", |a| (0..2).all(|i| matches!(a.entries[i].diff, DiffSlot::Ready(..))));
+    assert_eq!(fx.gh_log().matches("pr view").count(), views);
+
+    let screen = render(&mut app);
+    assert!(screen.contains("#18 MERGED") && screen.contains("#19 MERGED"), "{screen}");
+    assert!(screen.contains("PR #18 merged 2026-12-15 https://github.com/o/r/pull/18"), "{screen}");
+    app.filter.merged = true;
+    assert_eq!(app.visible(), vec![0, 1]);
 }

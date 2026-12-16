@@ -127,7 +127,7 @@ fn open_refuses_bad_records() {
     assert!(err.contains("title is empty"), "{err}");
 
     let mut rec = fx.record();
-    rec.pr = Some(gh_pr_maker::schema::OpenedPr { number: 3, url: "u".into(), opened_at: None });
+    rec.pr = Some(gh_pr_maker::schema::OpenedPr { number: 3, url: "u".into(), ..Default::default() });
     let err = ops::open_pr(&fx.tools, &rec, "T", "B", &mut |_| {}).unwrap_err().to_string();
     assert!(err.contains("already open"), "{err}");
     assert!(!fx.remote_has_fix());
