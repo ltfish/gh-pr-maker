@@ -85,38 +85,58 @@ pub struct Entry {
     pub busy: Option<Busy>,
 }
 
-/// The filter of the PR list. A PR is shown if it has one of the checked kinds, or if no kind is checked,
-/// and if its title or branch contains `text`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The filter of the PR list. A PR is shown if it has one of the checked kinds, and if its title or branch
+/// contains `text`.
+/// `other` covers the PRs that do not have any other kind, so checking every kind shows every PR.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filter {
     pub merged: bool,
     pub opened: bool,
     pub unpushed: bool,
     pub local_diffs: bool,
+    pub other: bool,
     pub text: String,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Filter {
+            merged: true,
+            opened: true,
+            unpushed: true,
+            local_diffs: true,
+            other: true,
+            text: String::new(),
+        }
+    }
 }
 
 impl Filter {
     pub fn is_active(&self) -> bool {
-        self.any_kind() || !self.text.is_empty()
+        !self.all_kinds() || !self.text.is_empty()
     }
 
-    fn any_kind(&self) -> bool {
-        self.merged || self.opened || self.unpushed || self.local_diffs
+    fn all_kinds(&self) -> bool {
+        self.merged && self.opened && self.unpushed && self.local_diffs && self.other
     }
 
     /// A short summary, such as `opened, "loop"`.
     pub fn describe(&self) -> String {
-        let mut parts: Vec<String> = [
-            (self.merged, "merged"),
-            (self.opened, "opened"),
-            (self.unpushed, "unpushed"),
-            (self.local_diffs, "pushed with local diffs"),
-        ]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, name)| name.to_string())
-        .collect();
+        let mut parts: Vec<String> = Vec::new();
+        if !self.all_kinds() {
+            let kinds: Vec<&str> = [
+                (self.merged, "merged"),
+                (self.opened, "opened"),
+                (self.unpushed, "unpushed"),
+                (self.local_diffs, "pushed with local diffs"),
+                (self.other, "other"),
+            ]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| name)
+            .collect();
+            parts.push(if kinds.is_empty() { "no kinds".to_string() } else { kinds.join(", ") });
+        }
         if !self.text.is_empty() {
             parts.push(format!("{:?}", self.text));
         }
@@ -131,16 +151,18 @@ pub enum FilterItem {
     Opened,
     Unpushed,
     LocalDiffs,
+    Other,
     Text,
     Clear,
 }
 
 impl FilterItem {
-    pub const ALL: [FilterItem; 6] = [
+    pub const ALL: [FilterItem; 7] = [
         FilterItem::Merged,
         FilterItem::Opened,
         FilterItem::Unpushed,
         FilterItem::LocalDiffs,
+        FilterItem::Other,
         FilterItem::Text,
         FilterItem::Clear,
     ];
@@ -431,14 +453,20 @@ impl App {
 
     pub fn matches_filter(&self, idx: usize) -> bool {
         let f = &self.filter;
-        if f.any_kind() {
+        if !f.all_kinds() {
             let state = self.pr_state(idx);
             let remote = self.remote_branch(idx).map(RemoteBranch::state);
-            let kind = (f.merged && state == Some("MERGED"))
-                || (f.opened && state == Some("OPEN"))
-                || (f.unpushed && remote == Some(RemoteState::NotPushed))
-                || (f.local_diffs && matches!(remote, Some(RemoteState::Ahead | RemoteState::Differs)));
-            if !kind {
+            let merged = state == Some("MERGED");
+            let has_pr = state.is_some() || self.file.prs[idx].pr.is_some();
+            // GitHub usually deletes the branch of a merged PR, so only records without a PR are unpushed
+            let kinds = [
+                (f.merged, merged),
+                (f.opened, state == Some("OPEN")),
+                (f.unpushed, !has_pr && remote == Some(RemoteState::NotPushed)),
+                (f.local_diffs, !merged && matches!(remote, Some(RemoteState::Ahead | RemoteState::Differs))),
+            ];
+            let other = kinds.iter().all(|(_, is)| !is);
+            if !(kinds.iter().any(|(on, is)| *on && *is) || (f.other && other)) {
                 return false;
             }
         }
@@ -847,6 +875,7 @@ impl App {
                     FilterItem::Opened => &mut f.opened,
                     FilterItem::Unpushed => &mut f.unpushed,
                     FilterItem::LocalDiffs => &mut f.local_diffs,
+                    FilterItem::Other => &mut f.other,
                     FilterItem::Text | FilterItem::Clear => unreachable!(),
                 };
                 *flag = !*flag;

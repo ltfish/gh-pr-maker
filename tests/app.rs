@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use common::Fixture;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use gh_pr_maker::app::{App, DiffSlot, FilterItem, Focus, Popup, editor_text};
+use gh_pr_maker::app::{App, DiffSlot, Filter, FilterItem, Focus, Popup, editor_text};
 use gh_pr_maker::ops::RemoteState;
 use gh_pr_maker::schema::{OpenedPr, PrFile, PrRecord};
 use ratatui::Terminal;
@@ -265,12 +265,14 @@ fn force_push_differing_branch() {
 #[test]
 fn filter_dialog() {
     let fx = Fixture::new();
-    // PR 1 is not pushed, PR 2 is open and differs from its remote branch, and PR 3 is merged
+    // PR 1 is not pushed, PR 2 is open and differs from its remote branch, PR 3 is merged and its branch is
+    // deleted, and PR 4 is pushed without a PR
     fx.branch("loop", true);
     common::git(&fx.work, &["checkout", "-q", "loop"]);
     common::git(&fx.work, &["commit", "-q", "--amend", "-m", "loop 2"]);
     common::git(&fx.work, &["checkout", "-q", "main"]);
-    fx.branch("done", true);
+    fx.branch("done", false);
+    fx.branch("up", true);
     let pr = |n: u64| {
         Some(OpenedPr { number: n, url: format!("https://github.com/o/r/pull/{n}"), ..Default::default() })
     };
@@ -290,34 +292,54 @@ fn filter_dialog() {
             pr: pr(18),
             ..fx.record()
         },
+        PrRecord {
+            branch: "up".into(),
+            title: "Up to date".into(),
+            head: Some("me:up".into()),
+            ..fx.record()
+        },
     ];
     let path = fx.write_records(recs);
     let mut app = App::new(path.clone(), PrFile::load(&path).unwrap(), fx.tools.clone());
     wait(&mut app, "the diffs and statuses", |a| {
-        (0..3).all(|i| a.remote_branch(i).is_some())
-            && a.entries[1].status.is_some()
-            && a.entries[2].status.is_some()
+        (0..4).all(|i| a.remote_branch(i).is_some()) && a.entries[1].status.is_some() && a.is_merged(2)
     });
-    assert_eq!(app.visible(), vec![0, 1, 2]);
+    assert!(!app.filter.is_active());
+    assert_eq!(app.visible(), vec![0, 1, 2, 3]);
 
     keys(&mut app, "/ ");
     assert!(matches!(app.popup, Some(Popup::Filter { item: FilterItem::Merged })));
-    assert_eq!((app.visible(), app.selected), (vec![2], 2));
+    assert_eq!(app.visible(), vec![0, 1, 3]);
     let screen = render(&mut app);
-    for want in ["[x] Merged", "[ ] Opened", "Pushed but with local diffs", "Showing 1 of 3 PRs"] {
+    for want in ["[ ] Merged", "[x] Opened", "Pushed but with local diffs", "[x] Other", "Showing 3 of 4 PRs"]
+    {
         assert!(screen.contains(want), "missing {want:?} in\n{screen}");
     }
-    keys(&mut app, " j ");
-    assert_eq!((app.visible(), app.selected), (vec![1], 1));
-    keys(&mut app, " j ");
+    // PR 2 is still shown as a PR with local diffs
+    keys(&mut app, "j ");
+    assert_eq!(app.visible(), vec![0, 1, 3]);
+    // the merged PR without a remote branch is not unpushed
+    keys(&mut app, "j ");
+    assert_eq!(app.visible(), vec![1, 3]);
+    keys(&mut app, "j ");
+    assert_eq!((app.visible(), app.selected), (vec![3], 3));
+    keys(&mut app, "j ");
+    assert!(app.visible().is_empty() && !app.has_selection());
+    assert_eq!(app.filter.describe(), "no kinds");
+    keys(&mut app, "kk ");
     assert_eq!((app.visible(), app.selected), (vec![0], 0));
-    keys(&mut app, " j ");
-    assert_eq!(app.visible(), vec![1]);
-    keys(&mut app, " ");
+    keys(&mut app, "kk ");
+    assert_eq!(app.visible(), vec![0, 2]);
+    assert_eq!(app.filter.describe(), "merged, unpushed");
+
+    // Clear filters checks every box
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::Enter);
     assert!(!app.filter.is_active());
+    assert_eq!(app.visible(), vec![0, 1, 2, 3]);
 
     // the text matches titles and branches, ignoring case
-    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::BackTab);
     keys(&mut app, "FINISH");
     assert_eq!(app.visible(), vec![2]);
     ctrl(&mut app, 'u');
@@ -326,7 +348,7 @@ fn filter_dialog() {
     press(&mut app, KeyCode::Esc);
     assert!(app.popup.is_none());
     let screen = render(&mut app);
-    for want in ["PRs 1/1 (of 3)", "filter: \"done\"", "[filtered]", "Finish it"] {
+    for want in ["PRs 1/1 (of 4)", "filter: \"done\"", "[filtered]", "Finish it"] {
         assert!(screen.contains(want), "missing {want:?} in\n{screen}");
     }
 
@@ -348,7 +370,7 @@ fn filter_dialog() {
     press(&mut app, KeyCode::BackTab);
     press(&mut app, KeyCode::Enter);
     assert!(!app.filter.is_active());
-    assert_eq!(app.visible(), vec![0, 1, 2]);
+    assert_eq!(app.visible(), vec![0, 1, 2, 3]);
     assert!(app.has_selection());
 
     // batch keys and :N only reach the PRs that are shown
@@ -412,6 +434,10 @@ fn merged_prs_are_marked_and_not_refetched() {
     let screen = render(&mut app);
     assert!(screen.contains("#18 MERGED") && screen.contains("#19 MERGED"), "{screen}");
     assert!(screen.contains("PR #18 merged 2026-12-15 https://github.com/o/r/pull/18"), "{screen}");
-    app.filter.merged = true;
+    // the branch of PR 2 is not pushed, but PR 2 is only merged
+    app.filter =
+        Filter { merged: false, opened: false, local_diffs: false, other: false, ..Filter::default() };
+    assert!((0..2).all(|i| !app.matches_filter(i)));
+    app.filter = Filter { merged: true, unpushed: false, ..app.filter.clone() };
     assert_eq!(app.visible(), vec![0, 1]);
 }

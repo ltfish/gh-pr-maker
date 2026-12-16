@@ -436,7 +436,9 @@ Commands (type : anywhere)
 
 Filter dialog
   Tab/S-Tab, j/k, arrows   move between items (j/k type in the text box)
-  Space or Enter           toggle a checkbox, or clear the filter on the button
+  Space or Enter           toggle a checkbox, or press the button
+  Other                    PRs that match no other checkbox
+  Clear filters            check every box and clear the text
   Esc, or Enter in the text box   close the dialog";
 
 fn draw_popup(f: &mut Frame, app: &mut App) {
@@ -526,6 +528,7 @@ fn draw_popup(f: &mut Frame, app: &mut App) {
                 check(FilterItem::Opened, f_.opened, "Opened"),
                 check(FilterItem::Unpushed, f_.unpushed, "Unpushed"),
                 check(FilterItem::LocalDiffs, f_.local_diffs, "Pushed but with local diffs"),
+                check(FilterItem::Other, f_.other, "Other"),
                 Line::styled(
                     format!("{}Text: {}{text_cursor}", cursor(FilterItem::Text), f_.text),
                     style(FilterItem::Text),

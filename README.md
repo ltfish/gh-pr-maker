@@ -105,6 +105,7 @@ Press `/` in the list, or type `:filter`, to open the filter dialog:
 ┃▸ [x] Opened                            ┃
 ┃  [ ] Unpushed                          ┃
 ┃  [x] Pushed but with local diffs       ┃
+┃  [ ] Other                             ┃
 ┃  Text: loop                            ┃
 ┃  [ Clear filters ]                     ┃
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
@@ -114,18 +115,22 @@ Press `/` in the list, or type `:filter`, to open the filter dialog:
 |---|---|
 | Merged | are merged on GitHub. |
 | Opened | are open on GitHub, including drafts. |
-| Unpushed | have a branch that does not exist on the push remote. |
-| Pushed but with local diffs | have a local branch that is ahead of or differs from its remote branch. |
+| Unpushed | do not have a PR on GitHub, and have a branch that does not exist on the push remote. |
+| Pushed but with local diffs | are not merged, and have a local branch that is ahead of or differs from its remote branch. |
+| Other | do not match any other checkbox, such as up-to-date branches without a PR, closed PRs, and PRs whose GitHub status or remote branch has not loaded yet. |
 
-The list shows the PRs that match any checked box (or every PR when no box is checked), and whose title or branch
-contains the text, ignoring case. A PR whose GitHub status or remote branch has not loaded yet does not match any
-checkbox. The list updates as you change the filter.
+Every checkbox is checked when gpm starts, so the list shows every PR. A merged PR only matches `Merged`, even when
+GitHub has deleted its branch. An open PR can match both `Opened` and `Pushed but with local diffs`.
+
+The list shows the PRs that match any checked box, and whose title or branch contains the text, ignoring case.
+The list updates as you change the filter.
 
 Tab, Shift-Tab, the arrow keys, and `j`/`k` move between the items (`j` and `k` are typed in the text box).
-Space or Enter toggles a checkbox. Enter on `Clear filters` clears the filter and shows every PR. Esc, or Enter in
-the text box, closes the dialog.
+Space or Enter toggles a checkbox. Enter on `Clear filters` checks every box, clears the text, and shows every PR.
+Esc, or Enter in the text box, closes the dialog.
 
-While a filter is active, the bottom of the list shows the filter, and the following rules apply:
+While a filter is active, which means that a box is unchecked or the text is not empty, the bottom of the list
+shows the filter, and the following rules apply:
 
 - `j`/`k`/`g`/`G` only move between the PRs that are shown.
 - `O`, `F`, `:openall`, and `:pushall` only act on the PRs that are shown.
