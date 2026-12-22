@@ -231,7 +231,21 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         });
     }
 
-    let block = pane(&title, focused);
+    app.refresh_found(idx);
+    let e = &app.entries[idx];
+    let mut block = pane(&title, focused);
+    if !app.find.is_empty() && matches!(e.diff, DiffSlot::Ready(..)) {
+        let count = match (e.found.matches.len(), e.found.current) {
+            (0, _) => "no matches".to_string(),
+            (1, None) => "1 match".to_string(),
+            (n, None) => format!("{n} matches"),
+            (n, Some(i)) => format!("{}/{n}", i + 1),
+        };
+        let text = truncate(&format!("{:?}", app.find), (area.width as usize).saturating_sub(40).max(10));
+        block = block.title_bottom(
+            Line::styled(format!(" find: {text} {count} "), Style::new().fg(Color::Yellow)).left_aligned(),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     let head_h = (head.len() as u16).min(inner.height.saturating_sub(1));
@@ -249,8 +263,19 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         DiffSlot::Ready(_, view) => {
             let start = e.diff_scroll;
-            let lines = view.styled(start..start + body_area.height as usize);
-            f.render_widget(Paragraph::new(lines), body_area);
+            let screen = start..start + body_area.height as usize;
+            // We shift long lines to the left when the current match is past the right edge
+            let shift = e
+                .found
+                .current
+                .and_then(|i| e.found.matches.get(i))
+                .filter(|m| screen.contains(&m.line))
+                .map(|m| view.columns(m))
+                .filter(|cols| cols.end > body_area.width as usize)
+                .map_or(0, |cols| (cols.end + 10).saturating_sub(body_area.width as usize).min(cols.start));
+            let lines = view.styled(screen, &e.found.matches, e.found.current);
+            let shift = u16::try_from(shift).unwrap_or(u16::MAX);
+            f.render_widget(Paragraph::new(lines).scroll((0, shift)), body_area);
             if view.lines.len() > body_area.height as usize {
                 let pos = format!(" {}/{} ", start + 1, view.lines.len());
                 let w = pos.len() as u16;
@@ -350,11 +375,18 @@ fn draw_bar(f: &mut Frame, app: &App, area: Rect) {
         f.set_cursor_position((area.x + 1 + cmd.chars().count() as u16, area.y));
         return;
     }
+    if app.is_typing_find() {
+        f.render_widget(Paragraph::new(format!("/{}", app.find)), area);
+        f.set_cursor_position((area.x + 1 + Line::raw(app.find.as_str()).width() as u16, area.y));
+        return;
+    }
     let hints = match app.focus {
         Focus::List => {
             "j/k move · / filter · a approve · o open · O open all · f push · e edit · D diff · r refresh · b browser · w save · L log · ? help · q quit"
         }
-        Focus::Diff => "j/k scroll · ^d/^u half page · ]f/[f file · D hide · h back · ? help",
+        Focus::Diff => {
+            "j/k scroll · ^d/^u half page · / find · n/N match · ]f/[f file · D hide · h back · ? help"
+        }
         Focus::Title | Focus::Body => {
             "vim keys · :w save · :q back · Esc (normal) back · ^w h/j/k move · Tab next"
         }
@@ -422,8 +454,12 @@ List
 
 Diff
   j/k, ^d/^u, ^f/^b, g/G   scroll; PgUp/PgDn scroll by one page
-  ]f/[f or n/p             next/previous file
-  h, q or Esc              back to the list
+  ]f/[f                    next/previous file
+  /                        find text; Enter keeps the search, Esc cancels it
+                           lowercase text ignores case
+  n/N                      next/previous match
+  Esc                      clear the search, or go back to the list
+  h or q                   back to the list
   D                        hide the diff panel
 
 Editor (vim keys from edtui)
@@ -438,6 +474,7 @@ Commands (type : anywhere)
   :w  :wq  :x  :q  :q!  :e! (revert this PR's edits)
   :approve  :open  :openall  :push  :pushall  :log  :<n> (go to PR n)
   :diff (hide or show the diff panel)  :filter (open the filter dialog)
+  :find <text> (find text in the diff)
 
 Filter dialog
   Tab/S-Tab, j/k, arrows   move between items (j/k type in the text box)

@@ -71,6 +71,17 @@ Press `?` in the program for the full list.
 | `L` | Show the log of git and gh commands. |
 | `q` | Quit. gh-pr-maker asks before discarding unsaved changes. |
 
+*Diff*.
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `Ctrl-d` / `Ctrl-u`, PageUp / PageDown, `g` / `G` | Scroll the diff. |
+| `]f` / `[f` | Go to the next or previous file. |
+| `/` | Find text in the diff (see below). |
+| `n` / `N` | Go to the next or previous match. |
+| `Esc` | Clear the search, or return to the list when no search is active. |
+| `h` or `q` | Return to the list. |
+
 *Editor*. The title and body editors use the vim keys of [edtui](https://github.com/preiter93/edtui): normal,
 insert, visual, and search modes, motions, `d`/`c`/`y` operators, text objects, undo/redo, and `.` repeat.
 In normal mode:
@@ -93,6 +104,7 @@ In normal mode:
 | `:push`, `:pushall` | Same as `f` and `F`. |
 | `:diff` | Hide or show the diff panel. |
 | `:filter` | Open the filter dialog. |
+| `:find <text>` | Find text in the diff of the selected PR. |
 | `:N` | Go to PR number `N`. |
 | `:log`, `:help` | Show the log or the help. |
 
@@ -141,6 +153,20 @@ shows the filter, and the following rules apply:
 - When no PR matches the filter, no PR is selected, and the keys that act on one PR are disabled.
 
 The filter is not saved, and saving, reloading, and status refreshes still cover every PR.
+
+## FINDING TEXT IN THE DIFF
+
+Press `/` in the diff, or type `:find <text>` in any pane. The diff jumps to the first match as you type. Enter keeps
+the search, and Esc cancels it and scrolls the diff back.
+
+The search covers the commit list, the file headers, and the patch, including the `+` or `-` at the start of a line.
+For example, `+foo` finds the added lines that start with `foo`. Text in lowercase ignores case, and text with an
+uppercase letter matches case.
+
+Every match is highlighted, and the bottom of the diff shows the number of the current match. `n` and `N` wrap around
+at the ends of the diff. When a match is past the right edge, the diff shifts sideways to show it.
+
+The search stays active when you select another PR. Press Esc in the diff to clear it.
 
 ## FORCE PUSHING
 

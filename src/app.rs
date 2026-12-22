@@ -10,7 +10,7 @@ use edtui::clipboard::{Clipboard, InternalClipboard};
 use edtui::{EditorEventHandler, EditorMode, EditorState, Lines};
 
 use crate::cmd::Tools;
-use crate::diff::DiffView;
+use crate::diff::{DiffView, Match};
 use crate::gh::{ListedPr, PrView};
 use crate::ops::{DiffInfo, OpenOutcome, PushOutcome, RemoteBranch, RemoteState};
 use crate::schema::{OpenedPr, PrFile, PrRecord};
@@ -70,12 +70,29 @@ pub enum DiffSlot {
     Failed(String),
 }
 
+/// The matches of the searched text in one diff.
+#[derive(Default)]
+pub struct Found {
+    /// The text that `matches` belong to.
+    text: String,
+    pub matches: Vec<Match>,
+    /// The index of the current match. None before the user moves to a match in this diff.
+    pub current: Option<usize>,
+}
+
+/// The state to restore when the user cancels a search.
+struct FindInput {
+    text: String,
+    scroll: usize,
+}
+
 /// The UI state of one PR record.
 pub struct Entry {
     pub title: EditorState,
     pub body: EditorState,
     pub diff: DiffSlot,
     pub diff_scroll: usize,
+    pub found: Found,
     pub status: Option<PrView>,
     pub status_err: Option<String>,
     pub status_loading: bool,
@@ -212,6 +229,10 @@ pub struct App {
     /// The position of the first PR on the screen among the shown PRs.
     pub list_offset: usize,
     pub show_diff: bool,
+    /// The searched text in the diffs of every PR. Empty when no search is active.
+    pub find: String,
+    /// Set while the user types the searched text.
+    find_input: Option<FindInput>,
     pub filter: Filter,
     /// Whether no PR is selected because no PR matches the filter.
     no_selection: bool,
@@ -255,6 +276,7 @@ impl App {
                 body: new_editor(&rec.body, false, &clipboard),
                 diff: DiffSlot::Loading,
                 diff_scroll: 0,
+                found: Found::default(),
                 status: None,
                 status_err: None,
                 status_loading: false,
@@ -280,6 +302,8 @@ impl App {
             list_page: 10,
             list_offset: 0,
             show_diff: true,
+            find: String::new(),
+            find_input: None,
             filter: Filter::default(),
             no_selection: false,
             editor_events: EditorEventHandler::default(),
@@ -320,6 +344,7 @@ impl App {
 
     fn load(&mut self, idx: usize) {
         self.entries[idx].diff = DiffSlot::Loading;
+        self.entries[idx].found = Found::default();
         self.pool.submit(Job::Load { idx, rec: self.file.prs[idx].clone() });
     }
 
@@ -671,6 +696,7 @@ impl App {
                         let view = DiffView::new(header, &loaded.diff.diff);
                         e.diff_scroll = e.diff_scroll.min(view.lines.len().saturating_sub(1));
                         e.diff = DiffSlot::Ready(Box::new(loaded.diff), view);
+                        e.found = Found::default();
                         e.existing_err = loaded.existing_err;
                         let had_existing = e.existing.is_some();
                         e.existing = loaded.existing;
@@ -766,6 +792,10 @@ impl App {
     pub fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
+            Event::Paste(text) if self.find_input.is_some() => {
+                self.find.push_str(&text.lines().next().unwrap_or_default().replace('\t', "    "));
+                self.find_first();
+            }
             Event::Paste(text) => {
                 let focus = self.focus;
                 if let Some(e) = self.entries.get_mut(self.selected) {
@@ -796,6 +826,10 @@ impl App {
         }
         if self.cmdline.is_some() {
             self.on_cmdline_key(key);
+            return;
+        }
+        if self.find_input.is_some() {
+            self.on_find_key(key);
             return;
         }
         if self.entries.is_empty() {
@@ -916,6 +950,10 @@ impl App {
     /// Run an ex-style command typed after `:`.
     pub fn run_command(&mut self, cmd: &str) {
         let in_editor = self.focus.is_editor();
+        if let Some(text) = cmd.strip_prefix("find").filter(|t| t.is_empty() || t.starts_with(' ')) {
+            self.run_find(text.trim());
+            return;
+        }
         match cmd {
             "" => {}
             "w" => {
@@ -962,6 +1000,131 @@ impl App {
     fn cycle(&self, focus: Focus, forward: bool) -> Focus {
         let f = if forward { focus.next() } else { focus.prev() };
         if f == Focus::Diff && !self.show_diff { if forward { f.next() } else { f.prev() } } else { f }
+    }
+
+    pub fn is_typing_find(&self) -> bool {
+        self.find_input.is_some()
+    }
+
+    /// Update the matches of a record if the searched text or the diff changed.
+    pub fn refresh_found(&mut self, idx: usize) {
+        let e = &mut self.entries[idx];
+        if e.found.text == self.find {
+            return;
+        }
+        let matches = match &e.diff {
+            DiffSlot::Ready(_, view) => view.find(&self.find),
+            _ => Vec::new(),
+        };
+        e.found = Found { text: self.find.clone(), matches, current: None };
+    }
+
+    fn start_find(&mut self) {
+        self.message = None;
+        let scroll = self.entries[self.selected].diff_scroll;
+        self.find_input = Some(FindInput { text: std::mem::take(&mut self.find), scroll });
+    }
+
+    /// Run `:find`. Without a text, let the user type the searched text.
+    fn run_find(&mut self, text: &str) {
+        if !self.require_selection() {
+            return;
+        }
+        self.show_diff = true;
+        self.focus = Focus::Diff;
+        if text.is_empty() {
+            self.start_find();
+            return;
+        }
+        self.message = None;
+        self.find = text.to_string();
+        self.find_first();
+        self.report_no_match();
+    }
+
+    fn report_no_match(&mut self) {
+        let e = &self.entries[self.selected];
+        if !matches!(e.diff, DiffSlot::Ready(..)) {
+            self.error("the diff is not loaded");
+        } else if e.found.matches.is_empty() {
+            self.error(format!("no matches for {:?}", self.find));
+        }
+    }
+
+    /// Go to the first match at or after the line where the search started, and wrap around at the end.
+    fn find_first(&mut self) {
+        self.refresh_found(self.selected);
+        let e = &mut self.entries[self.selected];
+        if let Some(input) = &self.find_input {
+            e.diff_scroll = input.scroll;
+        }
+        let from = e.diff_scroll;
+        let pos = e.found.matches.iter().position(|m| m.line >= from).unwrap_or(0);
+        self.go_to_match(pos);
+    }
+
+    /// Go to the next or previous match. We start from the current match if it is on the screen, and from the
+    /// top of the screen otherwise.
+    fn find_step(&mut self, forward: bool) {
+        if self.find.is_empty() {
+            self.error("no search is active, press / to find text in the diff");
+            return;
+        }
+        self.refresh_found(self.selected);
+        self.report_no_match();
+        let e = &self.entries[self.selected];
+        let n = e.found.matches.len();
+        if n == 0 {
+            return;
+        }
+        let top = e.diff_scroll;
+        let screen = top..top + self.diff_height.max(1);
+        let current = e.found.current.filter(|&i| screen.contains(&e.found.matches[i].line));
+        let pos = match current {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None => {
+                let below = e.found.matches.partition_point(|m| m.line < top);
+                if forward { below % n } else { (below + n - 1) % n }
+            }
+        };
+        self.go_to_match(pos);
+    }
+
+    /// Make a match the current match, and scroll the diff if the match is not on the screen.
+    fn go_to_match(&mut self, pos: usize) {
+        let height = self.diff_height.max(1);
+        let e = &mut self.entries[self.selected];
+        let Some(m) = e.found.matches.get(pos) else { return };
+        if !(e.diff_scroll..e.diff_scroll + height).contains(&m.line) {
+            e.diff_scroll = m.line.saturating_sub(height / 3);
+        }
+        e.found.current = Some(pos);
+    }
+
+    fn on_find_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter if !self.find.is_empty() => {
+                self.find_input = None;
+                self.report_no_match();
+                return;
+            }
+            KeyCode::Backspace if !self.find.is_empty() => {
+                self.find.pop();
+            }
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace => {
+                if let Some(input) = self.find_input.take() {
+                    self.find = input.text;
+                    self.entries[self.selected].diff_scroll = input.scroll;
+                }
+                return;
+            }
+            KeyCode::Char('u') if ctrl => self.find.clear(),
+            KeyCode::Char(c) if !ctrl => self.find.push(c),
+            _ => return,
+        }
+        self.find_first();
     }
 
     fn toggle_diff(&mut self) {
@@ -1085,8 +1248,6 @@ impl App {
                 self.pending_bracket = Some(c);
                 return true;
             }
-            KeyCode::Char('n') if !from_list => view.next_file(cur).unwrap_or(cur),
-            KeyCode::Char('p') if !from_list => view.prev_file(cur).unwrap_or(cur),
             KeyCode::Char('j') | KeyCode::Down if !from_list => cur + 1,
             KeyCode::Char('k') | KeyCode::Up if !from_list => cur.saturating_sub(1),
             KeyCode::Char(' ') if !from_list => cur + page,
@@ -1103,6 +1264,10 @@ impl App {
             return;
         }
         match key.code {
+            KeyCode::Char('/') => self.start_find(),
+            KeyCode::Char('n') => self.find_step(true),
+            KeyCode::Char('N') => self.find_step(false),
+            KeyCode::Esc if !self.find.is_empty() => self.find.clear(),
             KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left | KeyCode::Char('q') => {
                 self.focus = Focus::List
             }

@@ -494,3 +494,69 @@ fn page_keys_move_the_selection() {
     press(&mut app, KeyCode::PageUp);
     assert_eq!((app.selected, app.entries[48].diff_scroll), (48, 0));
 }
+
+#[test]
+fn find_in_diff() {
+    let fx = Fixture::new();
+    let mut text: String = (1..=80).map(|n| format!("line {n}\n")).collect();
+    text.push_str(&format!("{}Needle at the end\n", "x".repeat(200)));
+    common::git(&fx.work, &["checkout", "-q", "fix"]);
+    std::fs::write(fx.work.join("long.txt"), text).unwrap();
+    common::git(&fx.work, &["add", "."]);
+    common::git(&fx.work, &["commit", "-q", "-m", "long"]);
+    common::git(&fx.work, &["checkout", "-q", "main"]);
+    let path = fx.write_records(vec![fx.record(), fx.record()]);
+    let mut app = App::new(path.clone(), PrFile::load(&path).unwrap(), fx.tools.clone());
+    wait(&mut app, "the diffs", |a| a.entries.iter().all(|e| matches!(e.diff, DiffSlot::Ready(..))));
+    render(&mut app);
+
+    // Esc restores the scroll position
+    keys(&mut app, "ljj/+line 7");
+    assert!(app.is_typing_find() && app.entries[0].diff_scroll > 2);
+    let screen = render(&mut app);
+    for want in ["/+line 7", "find: \"+line 7\" 1/11"] {
+        assert!(screen.contains(want), "missing {want:?} in\n{screen}");
+    }
+    keys(&mut app, "\x1b");
+    assert_eq!((app.entries[0].diff_scroll, app.find.as_str(), app.focus), (2, "", Focus::Diff));
+
+    // n and N wrap around
+    keys(&mut app, "/+line 7\n");
+    assert!(!app.is_typing_find());
+    let current = |a: &App| a.entries[0].found.current;
+    keys(&mut app, "N");
+    assert_eq!(current(&app), Some(10));
+    keys(&mut app, "n");
+    assert_eq!(current(&app), Some(0));
+    keys(&mut app, "n");
+    assert_eq!(current(&app), Some(1));
+    // after scrolling away, n starts from the top of the screen
+    keys(&mut app, "gn");
+    assert_eq!(current(&app), Some(0));
+
+    // the search stays active for the next PR, and Esc clears it before leaving the diff
+    keys(&mut app, "hj");
+    let screen = render(&mut app);
+    assert!(screen.contains("find: \"+line 7\" 11 matches"), "{screen}");
+    keys(&mut app, "l\x1b");
+    assert_eq!((app.find.as_str(), app.focus), ("", Focus::Diff));
+    keys(&mut app, "n");
+    assert!(app.message.as_ref().unwrap().0.contains("no search is active"));
+    keys(&mut app, "\x1b");
+    assert_eq!(app.focus, Focus::List);
+
+    // :find shows the diff panel and shifts long lines
+    keys(&mut app, "D:find Needle\n");
+    assert!(app.show_diff && app.focus == Focus::Diff);
+    let screen = render(&mut app);
+    for want in ["Needle at", "find: \"Needle\" 1/1"] {
+        assert!(screen.contains(want), "missing {want:?} in\n{screen}");
+    }
+    keys(&mut app, ":find NEEDLE\n");
+    assert!(app.message.as_ref().unwrap().0.contains("no matches for \"NEEDLE\""));
+    assert!(render(&mut app).contains("find: \"NEEDLE\" no matches"));
+    keys(&mut app, "/");
+    assert!(app.message.is_none());
+    app.on_event(Event::Paste("needle\nmore".into()));
+    assert_eq!((app.find.as_str(), app.entries[1].found.current), ("needle", Some(0)));
+}
