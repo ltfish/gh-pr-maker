@@ -54,6 +54,7 @@ Press `?` in the program for the full list.
 | Key | Action |
 |---|---|
 | `j` / `k`, `g` / `G` | Move the selection. |
+| PageUp / PageDown | Move the selection by one page. |
 | `/` | Filter the list (see below). |
 | `a` or Space | Approve or unapprove the PR. |
 | `o` | Open the selected approved PR. |
@@ -63,7 +64,7 @@ Press `?` in the program for the full list.
 | `e`, `i` or Enter | Edit the body. `t` edits the title. |
 | `l` | Focus the diff. |
 | `D` | Hide or show the diff panel. The editor fills the right side while the diff panel is hidden. |
-| `J` / `K`, `Ctrl-d` / `Ctrl-u`, `]f` / `[f` | Scroll the diff, or jump between files. |
+| `J` / `K`, `Ctrl-d` / `Ctrl-u`, `Ctrl-f` / `Ctrl-b`, `]f` / `[f` | Scroll the diff, or jump between files. |
 | `r` / `R` | Reload the diff and status of one PR / all PRs. |
 | `b` | Open the PR in the browser. |
 | `w` or `Ctrl-s` | Save the JSON file. |

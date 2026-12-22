@@ -80,7 +80,7 @@ fn status_spans(view: &PrView) -> Vec<Span<'static>> {
     spans
 }
 
-fn draw_list(f: &mut Frame, app: &App, area: Rect) {
+fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let width = area.width.saturating_sub(4) as usize;
     let rows = app.visible();
     let items: Vec<ListItem> = rows
@@ -159,11 +159,15 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(p, area);
         return;
     }
+    // Each PR takes two lines
+    app.list_page = (block.inner(area).height as usize / 2).max(1);
+    let offset = app.list_offset.min(rows.len().saturating_sub(app.list_page));
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD));
-    let mut state = ListState::default().with_selected(pos);
+    let mut state = ListState::default().with_offset(offset).with_selected(pos);
     f.render_stateful_widget(list, area, &mut state);
+    app.list_offset = state.offset();
 }
 
 fn truncate(s: &str, width: usize) -> String {
@@ -399,6 +403,7 @@ fn centered(area: Rect, w_pct: u16, h_pct: u16) -> Rect {
 pub const HELP: &str = "\
 List
   j/k, g/G        move the selection
+  PgUp/PgDn       move the selection by one page
   /               filter the list by PR kind, title and branch
   a or Space      approve or unapprove the PR
   o               open the selected approved PR (push, then gh pr create)
@@ -408,7 +413,7 @@ List
   e, i or Enter   edit the body; t edits the title
   l               focus the diff
   D               hide or show the diff panel
-  J/K, ^d/^u      scroll the diff; ]f/[f jump between files
+  J/K, ^d/^u, ^f/^b   scroll the diff; ]f/[f jump between files
   r / R           reload the diff and PR status of one / all PRs
   b               open the PR in the browser
   w or ^s         save the JSON file
@@ -416,7 +421,7 @@ List
   q               quit
 
 Diff
-  j/k, ^d/^u, ^f/^b, g/G   scroll
+  j/k, ^d/^u, ^f/^b, g/G   scroll; PgUp/PgDn scroll by one page
   ]f/[f or n/p             next/previous file
   h, q or Esc              back to the list
   D                        hide the diff panel

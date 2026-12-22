@@ -441,3 +441,56 @@ fn merged_prs_are_marked_and_not_refetched() {
     app.filter = Filter { merged: true, unpushed: false, ..app.filter.clone() };
     assert_eq!(app.visible(), vec![0, 1]);
 }
+
+#[test]
+fn page_keys_move_the_selection() {
+    let fx = Fixture::new();
+    let recs = (1..=50).map(|n| PrRecord { title: format!("PR number {n:02}"), ..fx.record() }).collect();
+    let path = fx.write_records(recs);
+    let mut app = App::new(path.clone(), PrFile::load(&path).unwrap(), fx.tools.clone());
+    wait(&mut app, "the diffs", |a| a.entries.iter().all(|e| matches!(e.diff, DiffSlot::Ready(..))));
+    render(&mut app);
+    let page = app.list_page;
+    assert!(page > 2 && page < 25);
+
+    press(&mut app, KeyCode::PageDown);
+    assert_eq!((app.selected, app.entries[0].diff_scroll), (page, 0));
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(app.selected, 0);
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(app.selected, 0);
+    for _ in 0..50 {
+        press(&mut app, KeyCode::PageDown);
+    }
+    assert_eq!(app.selected, 49);
+
+    // the list only scrolls when the selection leaves the screen
+    render(&mut app);
+    assert_eq!(app.list_offset, 50 - page);
+    keys(&mut app, "k");
+    let screen = render(&mut app);
+    assert_eq!(app.list_offset, 50 - page);
+    assert!(screen.contains("PR number 50"), "{screen}");
+    press(&mut app, KeyCode::PageUp);
+    render(&mut app);
+    assert_eq!(app.list_offset, 48 - page);
+
+    // a filter that leaves less than one page of PRs scrolls the list back to the top
+    keys(&mut app, "/");
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::BackTab);
+    keys(&mut app, "number 4\x1b");
+    let screen = render(&mut app);
+    assert_eq!((app.visible().len(), app.list_offset), (10, 0));
+    assert!(screen.contains("PR number 40"), "{screen}");
+    press(&mut app, KeyCode::PageDown);
+    assert_eq!(app.selected, 48);
+
+    // the page keys scroll the diff when the diff has the focus
+    keys(&mut app, "l");
+    app.diff_height = 2;
+    press(&mut app, KeyCode::PageDown);
+    assert_eq!((app.selected, app.entries[48].diff_scroll), (48, 2));
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!((app.selected, app.entries[48].diff_scroll), (48, 0));
+}

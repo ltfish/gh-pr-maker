@@ -207,6 +207,10 @@ pub struct App {
     pub quit: bool,
     /// The height of the diff text area in the last frame.
     pub diff_height: usize,
+    /// The number of PRs that fit in the list in the last frame.
+    pub list_page: usize,
+    /// The position of the first PR on the screen among the shown PRs.
+    pub list_offset: usize,
     pub show_diff: bool,
     pub filter: Filter,
     /// Whether no PR is selected because no PR matches the filter.
@@ -273,6 +277,8 @@ impl App {
             log: Vec::new(),
             quit: false,
             diff_height: 20,
+            list_page: 10,
+            list_offset: 0,
             show_diff: true,
             filter: Filter::default(),
             no_selection: false,
@@ -524,6 +530,8 @@ impl App {
         self.selected = match to {
             Move::Next => rows[(pos + 1).min(rows.len() - 1)],
             Move::Prev => rows[pos.saturating_sub(1)],
+            Move::PageDown => rows[(pos + self.list_page).min(rows.len() - 1)],
+            Move::PageUp => rows[pos.saturating_sub(self.list_page)],
             Move::First => rows[0],
             Move::Last => last,
         };
@@ -988,6 +996,8 @@ impl App {
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(Move::Next),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(Move::Prev),
+            KeyCode::PageDown => self.move_selection(Move::PageDown),
+            KeyCode::PageUp => self.move_selection(Move::PageUp),
             KeyCode::Char('g') | KeyCode::Home => self.move_selection(Move::First),
             KeyCode::Char('G') | KeyCode::End => self.move_selection(Move::Last),
             KeyCode::Char('/') => self.popup = Some(Popup::Filter { item: FilterItem::Merged }),
@@ -1069,8 +1079,8 @@ impl App {
             KeyCode::Char('b') if ctrl => cur.saturating_sub(page),
             KeyCode::Char('J') if from_list => cur + 1,
             KeyCode::Char('K') if from_list => cur.saturating_sub(1),
-            KeyCode::PageDown => cur + page,
-            KeyCode::PageUp => cur.saturating_sub(page),
+            KeyCode::PageDown if !from_list => cur + page,
+            KeyCode::PageUp if !from_list => cur.saturating_sub(page),
             KeyCode::Char(c @ (']' | '[')) => {
                 self.pending_bracket = Some(c);
                 return true;
@@ -1192,6 +1202,8 @@ impl App {
 enum Move {
     Next,
     Prev,
+    PageDown,
+    PageUp,
     First,
     Last,
 }
