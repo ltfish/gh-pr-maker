@@ -67,7 +67,7 @@ Press `?` in the program for the full list.
 | `J` / `K`, `Ctrl-d` / `Ctrl-u`, `Ctrl-f` / `Ctrl-b`, `]f` / `[f` | Scroll the diff, or jump between files. |
 | `r` / `R` | Reload the diff and status of one PR / all PRs. |
 | `b` | Open the PR in the browser. |
-| `w` or `Ctrl-s` | Save the JSON file. |
+| `w` or `Ctrl-s` | Save your edits to the JSON file (see below). |
 | `L` | Show the log of git and gh commands. |
 | `q` | Quit. gh-pr-maker asks before discarding unsaved changes. |
 
@@ -102,7 +102,7 @@ In normal mode:
 
 | Command | Action |
 |---|---|
-| `:w` | Save the file. |
+| `:w` | Save your edits. |
 | `:q`, `:wq`, `:x` | Leave the editor, or quit from the list. |
 | `:q!` | Quit without saving. |
 | `:e!` | Discard the unsaved title and body edits of the selected PR. |
@@ -113,6 +113,33 @@ In normal mode:
 | `:find <text>` | Find text in the diff of the selected PR. |
 | `:N` | Go to PR number `N`. |
 | `:log`, `:help` | Show the log or the help. |
+
+## SAVING
+
+Other processes can change the JSON file while gh-pr-maker runs. A save reads the file again and only writes the
+fields that changed in gh-pr-maker: `title`, `body`, and `approved` when you edit them, and `pr` when gh-pr-maker
+opens, links, or marks a PR. Everything else in the file keeps its value and its order. A save without edits does not
+write the file.
+
+gh-pr-maker checks the file every second and loads the changes to the fields that you have not edited. It does not
+replace the title or body while you are typing in it. Restart gh-pr-maker to list the records that other processes
+added.
+
+*Conflicts*. When you and another process changed the same field of the same PR, a save writes your other edits and
+asks about each conflicting field:
+
+| Key | Action |
+|---|---|
+| `m` | Keep your value and save it. |
+| `t` | Take the value in the file. |
+| `Esc` | Decide later. Your edit stays unsaved. |
+
+A PR with a conflict does not open.
+
+*Problems with the file*. When the file is not valid JSON, a save fails and your edits stay unsaved. When a record is no
+longer in the file, the edits of this record stay unsaved. When the file does not exist, a save writes the whole file.
+
+gh-pr-maker does not lock the file. A change that another process makes in the few milliseconds of a save can be lost.
 
 ## FILTERING
 

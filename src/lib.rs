@@ -5,6 +5,7 @@ pub mod gh;
 pub mod git;
 pub mod ops;
 pub mod schema;
+pub mod sync;
 pub mod tui;
 pub mod ui;
 pub mod worker;

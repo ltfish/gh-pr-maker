@@ -642,3 +642,206 @@ fn replace_keys() {
     assert_eq!((app.focus, app.is_replacing()), (Focus::Body, false));
     assert_eq!(editor_text(&app.entries[0].title), "Mix a");
 }
+
+/// Change the JSON file like another process does.
+fn change_file(app: &App, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut v = read_json(app);
+    change(&mut v);
+    std::fs::write(&app.path, v.to_string()).unwrap();
+}
+
+fn read_json(app: &App) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(&app.path).unwrap()).unwrap()
+}
+
+fn message(app: &App) -> &str {
+    app.message.as_ref().map_or("", |m| &m.0)
+}
+
+/// Two records, `fix` and `loop`, with loaded diffs.
+fn start_two(fx: &Fixture) -> App {
+    fx.branch("loop", false);
+    let second = PrRecord {
+        branch: "loop".into(),
+        title: "Tweak loops".into(),
+        head: Some("me:loop".into()),
+        ..fx.record()
+    };
+    let path = fx.write_records(vec![fx.record(), second]);
+    let mut app = App::new(path.clone(), PrFile::load(&path).unwrap(), fx.tools.clone());
+    wait(&mut app, "the diffs", |a| a.entries.iter().all(|e| matches!(e.diff, DiffSlot::Ready(..))));
+    app
+}
+
+#[test]
+fn saving_keeps_the_changes_of_other_processes() {
+    let fx = Fixture::new();
+    let mut app = start_two(&fx);
+    // another process reorders the records, adds one, and changes fields that the user does not touch
+    keys(&mut app, "tA!\x1b\x1ba");
+    change_file(&app, |v| {
+        v["note"] = "new".into();
+        let prs = v["prs"].as_array_mut().unwrap();
+        prs[0]["body"] = "Their body".into();
+        prs[0]["jira"] = "X-1".into();
+        prs[1]["title"] = "Their title".into();
+        prs.swap(0, 1);
+        prs.insert(0, serde_json::json!({"dir": "work", "branch": "new", "title": "New"}));
+    });
+    let mut want = read_json(&app);
+    want["prs"][2]["title"] = "Fix a!".into();
+    want["prs"][2]["approved"] = true.into();
+    keys(&mut app, "w");
+    assert!(message(&app).starts_with("saved"), "{}", message(&app));
+    assert_eq!(read_json(&app), want);
+    assert!(!app.is_dirty());
+    // the save loads the fields that the user did not touch
+    assert_eq!(editor_text(&app.entries[0].body), "Their body");
+    assert_eq!(editor_text(&app.entries[1].title), "Their title");
+
+    // without edits, a save does not write the file
+    let text = std::fs::read_to_string(&app.path).unwrap() + "\n\n";
+    std::fs::write(&app.path, &text).unwrap();
+    keys(&mut app, "w");
+    assert_eq!(message(&app), "nothing to save");
+    assert_eq!(std::fs::read_to_string(&app.path).unwrap(), text);
+}
+
+#[test]
+fn conflicts_ask_the_user() {
+    let fx = Fixture::new();
+    let mut app = start_two(&fx);
+    let conflict = |app: &mut App| {
+        keys(app, "ggtA mine\x1b\x1bjtA mine\x1b\x1bk");
+        change_file(app, |v| {
+            v["prs"][0]["title"] = "Theirs 1".into();
+            v["prs"][1]["title"] = "Theirs 2".into();
+        });
+    };
+    conflict(&mut app);
+    // the approval does not conflict, so we save it
+    keys(&mut app, "a:wq\n");
+    assert!(!app.quit);
+    assert_eq!(read_json(&app)["prs"][0]["approved"], true);
+    assert_eq!(read_json(&app)["prs"][0]["title"], "Theirs 1");
+    let screen = render(&mut app);
+    for want in ["Conflict 1 of 2", "Fix a mine", "Theirs 1", "m: keep mine"] {
+        assert!(screen.contains(want), "missing {want:?} in\n{screen}");
+    }
+    // keep our first title, and take their second title
+    keys(&mut app, "xmt");
+    assert!(app.popup.is_none() && !app.is_dirty());
+    assert_eq!(read_json(&app)["prs"][0]["title"], "Fix a mine");
+    assert_eq!(read_json(&app)["prs"][1]["title"], "Theirs 2");
+    assert_eq!(editor_text(&app.entries[1].title), "Theirs 2");
+
+    // Esc leaves the edit unsaved, and keeping the other edit does not ask again
+    conflict(&mut app);
+    keys(&mut app, "w\x1bm");
+    assert!(app.popup.is_none() && app.is_dirty());
+    assert_eq!(read_json(&app)["prs"][0]["title"], "Theirs 1");
+    assert_eq!(read_json(&app)["prs"][1]["title"], "Theirs 2 mine");
+    // a PR with a conflict does not open
+    keys(&mut app, "oy");
+    assert!(matches!(&app.popup, Some(Popup::Conflicts { conflicts, .. }) if conflicts.len() == 1));
+    assert!(app.entries[0].busy.is_none());
+    // :e! drops our edit, and the next check loads their title
+    keys(&mut app, "\x1b:e!\n");
+    app.check_file();
+    assert_eq!((editor_text(&app.entries[0].title).as_str(), app.is_dirty()), ("Theirs 1", false));
+}
+
+#[test]
+fn file_changes_load_live() {
+    let fx = Fixture::new();
+    let mut app = start_two(&fx);
+    keys(&mut app, "jtA mine\x1b\x1bk");
+    // the periodic check loads the new title, and the edit of the second title stays unsaved
+    change_file(&app, |v| v["prs"][0]["title"] = "Theirs".into());
+    wait(&mut app, "the new title", |a| editor_text(&a.entries[0].title) == "Theirs");
+    assert!(message(&app).contains("loaded changes to 1 PR(s)"), "{}", message(&app));
+    assert_eq!(editor_text(&app.entries[1].title), "Tweak loops mine");
+    assert_eq!(read_json(&app)["prs"][1]["title"], "Tweak loops");
+
+    // the body does not change while the user is in insert mode
+    keys(&mut app, "ei");
+    change_file(&app, |v| v["prs"][0]["body"] = "Their body".into());
+    app.check_file();
+    assert_eq!(editor_text(&app.entries[0].body), "Body line 1\nline 2\n");
+    keys(&mut app, "\x1b");
+    app.check_file();
+    assert_eq!(editor_text(&app.entries[0].body), "Their body");
+    keys(&mut app, "\x1b");
+
+    // another branch reloads the diff, and a linked PR loads its status
+    change_file(&app, |v| {
+        v["prs"][0]["base"] = "fix".into();
+        v["prs"][0]["pr"] = serde_json::json!({"number": 17, "url": "https://github.com/o/r/pull/17"});
+    });
+    app.check_file();
+    wait(&mut app, "the status", |a| a.entries[0].status.is_some());
+    assert_eq!(app.record(0).pr.as_ref().unwrap().number, 17);
+    wait(&mut app, "the diff", |a| !matches!(a.entries[0].diff, DiffSlot::Loading));
+}
+
+#[test]
+fn unusable_files_keep_the_edits() {
+    let fx = Fixture::new();
+    let mut app = start_two(&fx);
+    let good = std::fs::read_to_string(&app.path).unwrap();
+    keys(&mut app, "tA!\x1b\x1b");
+    std::fs::write(&app.path, &good[..good.len() / 2]).unwrap();
+    // we only report a broken file if it is still broken at the next check
+    app.check_file();
+    assert!(!message(&app).contains("parsing"));
+    app.check_file();
+    assert!(message(&app).contains("parsing"));
+    keys(&mut app, "w");
+    assert!(message(&app).contains("save failed") && app.is_dirty());
+    assert_eq!(std::fs::read_to_string(&app.path).unwrap(), good[..good.len() / 2]);
+
+    // a removed record keeps its edits, and the other record is still saved
+    std::fs::write(&app.path, &good).unwrap();
+    change_file(&app, |v| drop(v["prs"].as_array_mut().unwrap().remove(0)));
+    keys(&mut app, "ajak");
+    keys(&mut app, "w");
+    assert!(message(&app).contains("no longer in the JSON file") && app.is_dirty());
+    assert_eq!(read_json(&app)["prs"].as_array().unwrap().len(), 1);
+    assert_eq!(read_json(&app)["prs"][0]["approved"], true);
+    keys(&mut app, "oy");
+    assert!(message(&app).contains("not opened") && app.entries[0].busy.is_none());
+
+    // a save writes a deleted file again
+    std::fs::remove_file(&app.path).unwrap();
+    keys(&mut app, "w");
+    assert!(!app.is_dirty());
+    assert_eq!(read_json(&app)["prs"][0]["title"], "Fix a!");
+    assert_eq!(read_json(&app)["prs"][1]["title"], "Tweak loops");
+}
+
+#[test]
+fn opening_uses_and_keeps_the_changes_of_other_processes() {
+    let fx = Fixture::new();
+    let mut app = start_two(&fx);
+    keys(&mut app, "ao");
+    change_file(&app, |v| v["prs"][0]["title"] = "Theirs".into());
+    keys(&mut app, "y");
+    // an edit during the open stays unsaved
+    keys(&mut app, "jtA mine\x1b\x1b");
+    change_file(&app, |v| v["prs"][1]["body"] = "Their body".into());
+    wait(&mut app, "the PR", |a| a.record(0).pr.is_some());
+    assert!(fx.gh_log().contains("--title Theirs"), "{}", fx.gh_log());
+    let v = read_json(&app);
+    assert_eq!(v["prs"][0]["pr"]["number"], 17);
+    assert_eq!((&v["prs"][1]["body"], &v["prs"][1]["title"]), (&"Their body".into(), &"Tweak loops".into()));
+    assert!(app.is_dirty());
+
+    // another process withdraws the approval while the confirm dialog is open
+    keys(&mut app, "awo");
+    assert_eq!(read_json(&app)["prs"][1]["approved"], true);
+    assert!(matches!(&app.popup, Some(Popup::ConfirmOpen(t)) if t == &[1]));
+    change_file(&app, |v| v["prs"][1]["approved"] = false.into());
+    keys(&mut app, "y");
+    assert!(message(&app).contains("no longer approves it"), "{}", message(&app));
+    assert!(app.entries[1].busy.is_none());
+}

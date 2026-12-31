@@ -94,7 +94,7 @@ impl Fixture {
 
     pub fn write_records(&self, prs: Vec<PrRecord>) -> PathBuf {
         let path = self.tmp.path().join("prs.json");
-        let file = PrFile { version: 1, prs, extra: Default::default() };
+        let file = PrFile { version: 1, prs, extra: Default::default(), base_dir: Default::default() };
         file.save(&path).unwrap();
         path
     }

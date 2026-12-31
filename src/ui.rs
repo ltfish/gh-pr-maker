@@ -434,6 +434,9 @@ fn centered(area: Rect, w_pct: u16, h_pct: u16) -> Rect {
     c
 }
 
+/// The number of lines that the conflict dialog shows of each value.
+const CONFLICT_LINES: usize = 6;
+
 pub const HELP: &str = "\
 List
   j/k, g/G        move the selection
@@ -484,7 +487,12 @@ Filter dialog
   Space or Enter           toggle a checkbox, or press the button
   Other                    PRs that match no other checkbox
   Clear filters            check every box and clear the text
-  Esc, or Enter in the text box   close the dialog";
+  Esc, or Enter in the text box   close the dialog
+
+Conflict dialog (you and another process changed the same field)
+  m                        keep my value and save it
+  t                        take the value in the JSON file
+  Esc                      decide later; the edit stays unsaved";
 
 fn draw_popup(f: &mut Frame, app: &mut App) {
     let Some(popup) = &app.popup else { return };
@@ -597,6 +605,41 @@ fn draw_popup(f: &mut Frame, app: &mut App) {
             let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
             f.render_widget(Clear, r);
             f.render_widget(Paragraph::new(lines).block(pane("Filter", true)), r);
+        }
+        Popup::Conflicts { conflicts, pos, .. } => {
+            let c = &conflicts[*pos];
+            let rec = app.record(c.idx);
+            let (mine, theirs) = (c.field.text(rec), c.field.text(&c.theirs));
+            // Start at the first line that differs
+            let mut start = mine.lines().zip(theirs.lines()).take_while(|(a, b)| a == b).count();
+            let mut lines = vec![
+                Line::from(format!("{} · {}", rec.key(), c.field.name())).bold(),
+                Line::from("You and another process both changed this field."),
+            ];
+            if mine.lines().eq(theirs.lines()) {
+                start = 0;
+                lines.push(Line::from("The values only differ in the line breaks at the end."));
+            }
+            for (title, text, color) in
+                [("Mine", &mine, Color::Green), ("In the JSON file", &theirs, Color::Cyan)]
+            {
+                let from = if start > 0 { format!(" (from line {})", start + 1) } else { String::new() };
+                lines.push(Line::raw(""));
+                lines.push(Line::from(format!("{title}{from}:")).bold());
+                let shown = text.lines().skip(start).take(CONFLICT_LINES);
+                lines.extend(shown.map(|l| Line::styled(format!("  {l}"), Style::new().fg(color))));
+                let more = text.lines().count().saturating_sub(start + CONFLICT_LINES);
+                if more > 0 {
+                    lines.push(Line::from(format!("  … {more} more line(s)")).dark_gray());
+                } else if text.lines().count() <= start {
+                    lines.push(Line::from("  (no more text)").dark_gray());
+                }
+            }
+            let r = centered(area, 70, 60);
+            f.render_widget(Clear, r);
+            let title = format!("Conflict {} of {}", pos + 1, conflicts.len());
+            let block = pane(&title, true).title_bottom(" m: keep mine · t: take the file's · Esc: later ");
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), r);
         }
         Popup::Quit => {
             let r = centered(area, 50, 20);

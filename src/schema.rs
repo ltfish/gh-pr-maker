@@ -18,6 +18,9 @@ pub struct PrFile {
     /// Unknown top-level fields. We write them back unchanged.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+    /// The directory that relative `dir` fields are resolved against.
+    #[serde(skip)]
+    pub base_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -94,6 +97,12 @@ impl PrRecord {
         }
     }
 
+    /// Resolve `dir` and normalize the line breaks of the body.
+    pub fn normalize(&mut self, base_dir: &Path) {
+        self.abs_dir = base_dir.join(&self.dir);
+        self.body = self.body.replace("\r\n", "\n");
+    }
+
     pub fn push_remote(&self) -> &str {
         self.push_remote.as_deref().unwrap_or(DEFAULT_PUSH_REMOTE)
     }
@@ -104,14 +113,14 @@ impl PrFile {
         let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut file: PrFile =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        file.resolve_dirs(path.parent().unwrap_or(Path::new(".")));
+        file.normalize(path.parent().unwrap_or(Path::new(".")));
         Ok(file)
     }
 
-    /// Resolve relative `dir` fields against the directory of the JSON file.
-    pub fn resolve_dirs(&mut self, base: &Path) {
+    pub fn normalize(&mut self, base_dir: &Path) {
+        self.base_dir = base_dir.to_path_buf();
         for rec in &mut self.prs {
-            rec.abs_dir = base.join(&rec.dir);
+            rec.normalize(base_dir);
         }
     }
 
@@ -148,19 +157,23 @@ impl PrFile {
         errors
     }
 
-    /// Write the file atomically.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let mut text = serde_json::to_string_pretty(self)?;
-        text.push('\n');
-        let tmp = tmp_path(path);
-        {
-            let mut f = fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-        Ok(())
+        write_file(path, self)
     }
+}
+
+/// Write a value to a JSON file atomically.
+pub fn write_file(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    let tmp = tmp_path(path);
+    {
+        let mut f = fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -242,8 +255,9 @@ mod tests {
                 },
             ],
             extra: Map::new(),
+            base_dir: PathBuf::new(),
         };
-        file.resolve_dirs(Path::new("/"));
+        file.normalize(Path::new("/"));
         let errors = file.validate().join("\n");
         assert!(errors.contains("unsupported version"));
         assert!(errors.contains("duplicate record"));

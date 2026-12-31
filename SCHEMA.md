@@ -77,10 +77,15 @@ gh-pr-maker keeps any other record field and writes it back unchanged.
 | `approved` | boolean | You approved this PR for opening. Omitted when `false`. |
 | `pr` | object | The opened PR: `number`, `url`, `opened_at` (an RFC 3339 timestamp, absent for a linked PR), and `merged_at` (see below). |
 
+gh-pr-maker only writes `title`, `body`, `approved`, and `pr`, and only when they change in gh-pr-maker. Other processes
+can change the file while gh-pr-maker runs (see SAVING in the README). gh-pr-maker finds a record by its `id`, or by its
+`dir` and `branch` if the record does not have an `id`. Write the file to a temporary file and rename it, so that
+gh-pr-maker does not read a half-written file.
+
 You may set `approved` by hand. Do not remove `pr` unless you want gh-pr-maker to open the PR again.
 
 *Merged PRs*. When GitHub reports that the PR of a record is merged, gh-pr-maker writes the merge time from
-GitHub into `pr.merged_at` (an RFC 3339 timestamp) and saves the file right away. Other unsaved edits stay
+GitHub into `pr.merged_at` (an RFC 3339 timestamp) right away. Your unsaved edits stay
 unsaved. If the record does not have `pr` but GitHub has a merged PR for the same head, gh-pr-maker writes that PR
 into `pr` with `merged_at`. gh-pr-maker does not fetch the status of a PR with `merged_at` again. Remove
 `merged_at` to fetch the status again.
@@ -115,7 +120,7 @@ Run `gh-pr-maker validate FILE` to print the resolved values of every record.
 
 When you open an approved PR, gh-pr-maker does the following:
 
-1. Saves the file.
+1. Saves your edits, and loads the changes that other processes made to the file.
 2. Checks that `branch` has commits on top of `base`.
 3. Looks for an open PR with the same head. If there is one, gh-pr-maker links it in `pr` and does not create a
    new PR.

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use anyhow::{Result, bail};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use edtui::actions::{DeleteChar, InsertChar, LineBreak, ReplaceChar};
 use edtui::clipboard::{Clipboard, InternalClipboard};
@@ -16,9 +17,11 @@ use crate::diff::{DiffView, Match};
 use crate::gh::{ListedPr, PrView};
 use crate::ops::{DiffInfo, OpenOutcome, PushOutcome, RemoteBranch, RemoteState};
 use crate::schema::{OpenedPr, PrFile, PrRecord};
+use crate::sync::{Conflict, Document, Field, Stamp, merge_record, stamp};
 use crate::worker::{Job, Msg, Pool};
 
 pub const STATUS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const FILE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const WORKER_THREADS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +209,13 @@ pub enum Popup {
     /// The records to force push, each with the remote commit that the push replaces.
     ConfirmPush(Vec<(usize, String)>),
     Quit,
+    /// The fields that both the user and another process changed. The user decides about them one by one.
+    Conflicts {
+        conflicts: Vec<Conflict>,
+        pos: usize,
+        /// Whether the user kept their value of any field, which we then save.
+        kept: bool,
+    },
     Log {
         scroll: usize,
     },
@@ -217,11 +227,31 @@ pub enum Popup {
     },
 }
 
+/// The result of merging with the JSON file.
+#[derive(Default)]
+struct SyncReport {
+    written: bool,
+    /// The number of records that changed because of the file.
+    loaded: usize,
+    conflicts: Vec<Conflict>,
+    /// The records that we could not merge, each with the reason.
+    skipped: Vec<(usize, String)>,
+    /// The number of records in the file that the list does not show.
+    unlisted: usize,
+}
+
 pub struct App {
     pub path: PathBuf,
     pub file: PrFile,
-    /// The file as last loaded or saved.
+    /// The values in the JSON file that we last merged. Fields with other values in `file` are unsaved edits.
     saved: PrFile,
+    /// The stamp of the JSON file when we last merged it. None if we need to merge the file again.
+    file_stamp: Option<Stamp>,
+    last_file_check: Instant,
+    /// How many times in a row we failed to read the JSON file.
+    file_errors: usize,
+    /// The skipped records and the number of unlisted records that we last told the user about.
+    reported: (Vec<(usize, String)>, usize),
     pub tools: Tools,
     pub entries: Vec<Entry>,
     pub selected: usize,
@@ -271,15 +301,21 @@ fn new_editor(text: &str, single_line: bool, clipboard: &Clipboard) -> EditorSta
     state
 }
 
+/// Replace an editor with a new one that shows `text`, and keep the cursor position where possible.
+fn replace_editor(state: &mut EditorState, text: &str, single_line: bool, clipboard: &Clipboard) {
+    let mut cursor = state.cursor;
+    *state = new_editor(text, single_line, clipboard);
+    cursor.row = cursor.row.min(state.lines.len().saturating_sub(1));
+    cursor.col = cursor.col.min(state.lines.len_col(cursor.row).unwrap_or(0).saturating_sub(1));
+    state.cursor = cursor;
+}
+
 pub fn editor_text(state: &EditorState) -> String {
     state.lines.to_string()
 }
 
 impl App {
-    pub fn new(path: PathBuf, mut file: PrFile, tools: Tools) -> App {
-        for rec in &mut file.prs {
-            rec.body = rec.body.replace("\r\n", "\n");
-        }
+    pub fn new(path: PathBuf, file: PrFile, tools: Tools) -> App {
         let (tx, rx) = channel();
         let pool = Pool::new(tools.clone(), WORKER_THREADS, tx);
         let clipboard = Clipboard::new(InternalClipboard::default());
@@ -303,6 +339,10 @@ impl App {
         let mut app = App {
             path,
             saved: file.clone(),
+            file_stamp: None,
+            last_file_check: Instant::now(),
+            file_errors: 0,
+            reported: Default::default(),
             file,
             tools,
             entries,
@@ -407,16 +447,17 @@ impl App {
 
     /// Write the `pr` field of a record to the file. Other unsaved edits stay unsaved.
     fn write_pr(&mut self, idx: usize, pr: OpenedPr) -> bool {
-        self.file.prs[idx].pr = Some(pr.clone());
-        let mut on_disk = self.saved.clone();
-        on_disk.prs[idx].pr = Some(pr);
-        match on_disk.save(&self.path) {
-            Ok(()) => {
-                self.saved = on_disk;
-                true
+        let what = format!("{}: PR #{} is not saved", self.file.prs[idx].key(), pr.number);
+        self.file.prs[idx].pr = Some(pr);
+        match self.sync(false) {
+            Ok(_) if self.saved.prs[idx].pr == self.file.prs[idx].pr => true,
+            Ok(report) => {
+                let why = report.skipped.into_iter().find(|(i, _)| *i == idx).map(|(_, why)| why);
+                self.error(format!("{what}: {}", why.unwrap_or("the JSON file links another PR".into())));
+                false
             }
             Err(e) => {
-                self.error(format!("save failed: {e:#}"));
+                self.error(format!("{what}: {e:#}"));
                 false
             }
         }
@@ -437,11 +478,12 @@ impl App {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.file.prs.iter().zip(&self.entries).zip(&self.saved.prs).any(|((rec, e), saved)| {
-            rec.approved != saved.approved
-                || editor_text(&e.title) != saved.title
-                || editor_text(&e.body) != saved.body
-        })
+        (0..self.entries.len()).any(|idx| self.is_record_dirty(idx))
+    }
+
+    fn is_record_dirty(&self, idx: usize) -> bool {
+        let (rec, saved) = (&self.file.prs[idx], &self.saved.prs[idx]);
+        rec.approved != saved.approved || rec.pr != saved.pr || self.is_edited(idx)
     }
 
     /// Whether the title or body of a record differs from the saved file.
@@ -451,18 +493,214 @@ impl App {
         editor_text(&e.title) != saved.title || editor_text(&e.body) != saved.body
     }
 
-    pub fn save(&mut self) -> bool {
+    /// Merge with the JSON file, and write the changed `pr` fields. Write the edits of the user as well if
+    /// `write_edits` is set.
+    fn sync(&mut self, write_edits: bool) -> Result<SyncReport> {
         self.sync_editors();
-        match self.file.save(&self.path) {
-            Ok(()) => {
-                self.saved = self.file.clone();
-                self.info(format!("saved {}", self.path.display()));
-                true
+        self.file_stamp = None;
+        let new_stamp = stamp(&self.path);
+        let has_new_pr = self.file.prs.iter().zip(&self.saved.prs).any(|(rec, saved)| rec.pr != saved.pr);
+        let mut report = SyncReport::default();
+        let mut doc = match Document::load(&self.path)? {
+            Some(doc) => doc,
+            None if write_edits || has_new_pr => {
+                report.written = true;
+                Document::from_file(&self.saved)?
             }
+            None => bail!("{} does not exist", self.path.display()),
+        };
+
+        let typing = self.focused_editor().is_some_and(|s| s.mode != EditorMode::Normal);
+        let typing_in = match self.focus {
+            Focus::Title if typing => Some(Field::Title),
+            Focus::Body if typing => Some(Field::Body),
+            _ => None,
+        };
+        let mut merged = Vec::new();
+        report.unlisted = doc.records().len();
+        for idx in 0..self.entries.len() {
+            let seen = &self.saved.prs[idx];
+            let pos = doc.find(seen);
+            if pos.is_ok() {
+                report.unlisted = report.unlisted.saturating_sub(1);
+            }
+            let theirs = pos.and_then(|pos| Ok((pos, doc.record(pos, &self.file.base_dir)?)));
+            let (pos, theirs) = match theirs {
+                Ok(found) => found,
+                Err(why) => {
+                    report.skipped.push((idx, why));
+                    continue;
+                }
+            };
+            let hold = typing_in.filter(|_| idx == self.selected);
+            let m = merge_record(&self.file.prs[idx], seen, &theirs, write_edits, hold);
+            for &field in &m.writes {
+                doc.set(pos, field, &m.mine)?;
+                report.written = true;
+            }
+            let theirs = &theirs;
+            report.conflicts.extend(m.conflicts.iter().map(|&field| Conflict {
+                idx,
+                field,
+                theirs: theirs.clone(),
+            }));
+            merged.push((idx, m));
+        }
+        if report.written {
+            doc.save(&self.path)?;
+        }
+
+        let settled = report.conflicts.is_empty() && !merged.iter().any(|(_, m)| m.held);
+        for (idx, m) in merged {
+            self.saved.prs[idx] = m.seen;
+            if self.set_record(idx, m.mine) {
+                report.loaded += 1;
+            }
+        }
+        if settled && !report.written {
+            self.file_stamp = new_stamp;
+        }
+        Ok(report)
+    }
+
+    /// Replace a record, and update the editors, the diff and the PR status. Returns true if the record
+    /// changed. False otherwise.
+    fn set_record(&mut self, idx: usize, new: PrRecord) -> bool {
+        if self.file.prs[idx] == new {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.file.prs[idx], new);
+        let new = &self.file.prs[idx];
+        let e = &mut self.entries[idx];
+        if editor_text(&e.title) != new.title {
+            replace_editor(&mut e.title, &new.title, true, &self.clipboard);
+        }
+        if editor_text(&e.body) != new.body {
+            replace_editor(&mut e.body, &new.body, false, &self.clipboard);
+        }
+        let source = |r: &PrRecord| {
+            let (repo, base, head) = (r.repo.clone(), r.base.clone(), r.head.clone());
+            (r.abs_dir.clone(), r.branch.clone(), r.push_remote.clone(), repo, base, head)
+        };
+        let source_changed = source(&old) != source(new);
+        let pr_changed = old.pr != new.pr;
+        if pr_changed {
+            e.status = None;
+            e.status_err = None;
+            e.existing = None;
+        }
+        if source_changed || (pr_changed && new.pr.is_none()) {
+            self.load(idx);
+        }
+        if pr_changed {
+            self.refresh_status(idx);
+        }
+        true
+    }
+
+    /// Load the changes that other processes made to the JSON file. Unsaved edits stay unsaved.
+    pub fn check_file(&mut self) {
+        if self.file_stamp.is_some() && stamp(&self.path) == self.file_stamp {
+            return;
+        }
+        let report = match self.sync(false) {
+            Ok(report) => report,
+            Err(e) => {
+                // The first failure can come from a process that is still writing the file
+                self.file_errors += 1;
+                if self.file_errors == 2 {
+                    self.error(format!("{e:#}"));
+                }
+                return;
+            }
+        };
+        self.file_errors = 0;
+        if report.loaded > 0 {
+            self.info(format!("loaded changes to {} PR(s) from the JSON file", report.loaded));
+        }
+        let reported = (report.skipped, report.unlisted);
+        if reported != self.reported {
+            if reported.1 > self.reported.1 {
+                self.info(format!("the JSON file has {} new PR(s), restart to list them", reported.1));
+            }
+            if let Some((idx, why)) = reported.0.iter().find(|s| !self.reported.0.contains(s)) {
+                self.error(format!("{}: {why}", self.file.prs[*idx].key()));
+            }
+            self.reported = reported;
+        }
+    }
+
+    /// Write the unsaved edits to the JSON file. Returns whether every edit is saved.
+    pub fn save(&mut self) -> bool {
+        self.save_edits(true)
+    }
+
+    fn save_edits(&mut self, ask: bool) -> bool {
+        let report = match self.sync(true) {
+            Ok(report) => report,
             Err(e) => {
                 self.error(format!("save failed: {e:#}"));
-                false
+                return false;
             }
+        };
+        let skipped: Vec<String> = report
+            .skipped
+            .iter()
+            .filter(|(idx, _)| self.is_record_dirty(*idx))
+            .map(|(idx, why)| format!("{}: {why}", self.file.prs[*idx].key()))
+            .collect();
+        let conflicts = report.conflicts.len();
+        if !skipped.is_empty() {
+            self.error(format!("not saved: {}", skipped.join("; ")));
+        } else if conflicts > 0 {
+            self.error(format!(
+                "{conflicts} edit(s) not saved: the JSON file has other changes to these fields"
+            ));
+        } else if report.written {
+            self.info(format!("saved {}", self.path.display()));
+        } else {
+            self.info("nothing to save");
+        }
+        if ask {
+            self.ask_about(report.conflicts);
+        }
+        skipped.is_empty() && conflicts == 0
+    }
+
+    fn ask_about(&mut self, conflicts: Vec<Conflict>) {
+        if !conflicts.is_empty() {
+            self.popup = Some(Popup::Conflicts { conflicts, pos: 0, kept: false });
+        }
+    }
+
+    fn on_conflict_key(&mut self, key: KeyEvent, conflicts: Vec<Conflict>, pos: usize, mut kept: bool) {
+        let Conflict { idx, field, theirs } = &conflicts[pos];
+        match key.code {
+            KeyCode::Char('m') => {
+                field.copy(theirs, &mut self.saved.prs[*idx]);
+                kept = true;
+            }
+            KeyCode::Char('t') => {
+                field.copy(theirs, &mut self.saved.prs[*idx]);
+                let mut rec = self.file.prs[*idx].clone();
+                field.copy(theirs, &mut rec);
+                self.replacing = None;
+                self.set_record(*idx, rec);
+            }
+            KeyCode::Esc => {}
+            _ => {
+                self.popup = Some(Popup::Conflicts { conflicts, pos, kept });
+                return;
+            }
+        }
+        if pos + 1 < conflicts.len() {
+            self.popup = Some(Popup::Conflicts { conflicts, pos: pos + 1, kept });
+        } else if kept {
+            self.save_edits(false);
+        } else if self.is_dirty() {
+            self.info("the other edits stay unsaved");
+        } else {
+            self.info("loaded the values from the JSON file");
         }
     }
 
@@ -475,6 +713,7 @@ impl App {
         self.entries[idx].body = new_editor(&body, false, &self.clipboard);
         self.file.prs[idx].title = title;
         self.file.prs[idx].body = body;
+        self.file_stamp = None;
         self.info("reverted edits");
     }
 
@@ -660,7 +899,21 @@ impl App {
 
     fn start_open(&mut self, indices: Vec<usize>) {
         // We save the file first so that the saved titles and bodies match the opened PRs
-        if self.is_dirty() && !self.save() {
+        let mut report = match self.sync(true) {
+            Ok(report) => report,
+            Err(e) => {
+                self.error(format!("save failed: {e:#}"));
+                return;
+            }
+        };
+        if let Some((idx, why)) = report.skipped.iter().find(|(idx, _)| indices.contains(idx)) {
+            self.error(format!("not opened: {}: {why}", self.file.prs[*idx].key()));
+            return;
+        }
+        report.conflicts.retain(|c| indices.contains(&c.idx));
+        if !report.conflicts.is_empty() {
+            self.error("not opened: the JSON file has other changes to the fields that you edited");
+            self.ask_about(report.conflicts);
             return;
         }
         for idx in indices {
@@ -678,10 +931,21 @@ impl App {
             return;
         }
         let Some(action) = self.queue.pop_front() else { return };
+        if let Action::Open(idx) = action {
+            self.check_file();
+            self.sync_editors();
+            let rec = &self.file.prs[idx];
+            if rec.pr.is_some() || !rec.approved {
+                let why = if rec.approved { "links a PR now" } else { "no longer approves it" };
+                self.entries[idx].busy = None;
+                self.error(format!("{}: not opened, the JSON file {why}", self.file.prs[idx].key()));
+                self.run_next();
+                return;
+            }
+        }
         self.running = true;
         match action {
             Action::Open(idx) => {
-                self.sync_editors();
                 let rec = self.file.prs[idx].clone();
                 self.info(format!("opening {} ...", rec.key()));
                 self.pool.submit(Job::Open { idx, title: rec.title.clone(), body: rec.body.clone(), rec });
@@ -731,6 +995,13 @@ impl App {
             Msg::Status { idx, result } => {
                 let e = &mut self.entries[idx];
                 e.status_loading = false;
+                if let (Ok(view), Some(pr)) = (&result, &self.file.prs[idx].pr)
+                    && view.number != pr.number
+                {
+                    // The record links another PR since we asked for the status
+                    self.refresh_status(idx);
+                    return;
+                }
                 match result {
                     Ok(view) => {
                         let merged = (view.state == "MERGED")
@@ -757,10 +1028,11 @@ impl App {
                 match result {
                     Ok(OpenOutcome::Created(pr)) | Ok(OpenOutcome::Linked(pr)) => {
                         let msg = format!("{key}: PR #{} {}", pr.number, pr.url);
-                        self.file.prs[idx].pr = Some(pr);
+                        self.log.push(msg.clone());
                         self.entries[idx].existing = None;
-                        self.save();
-                        self.info(msg);
+                        if self.write_pr(idx, pr) {
+                            self.message = Some((msg, false));
+                        }
                         self.load(idx);
                         self.refresh_status(idx);
                     }
@@ -797,6 +1069,10 @@ impl App {
         self.drain_messages();
         if self.no_selection {
             self.apply_filter();
+        }
+        if self.last_file_check.elapsed() >= FILE_CHECK_INTERVAL {
+            self.last_file_check = Instant::now();
+            self.check_file();
         }
         if self.last_refresh.elapsed() >= STATUS_REFRESH_INTERVAL {
             self.last_refresh = Instant::now();
@@ -898,6 +1174,7 @@ impl App {
                 KeyCode::Char('d') | KeyCode::Char('n') => self.quit = true,
                 _ => {}
             },
+            Popup::Conflicts { conflicts, pos, kept } => self.on_conflict_key(key, conflicts, pos, kept),
             Popup::Filter { item } => self.on_filter_key(key, item),
             Popup::Log { scroll } | Popup::Help { scroll } => {
                 let is_log = matches!(popup, Popup::Log { .. });
