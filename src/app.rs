@@ -6,7 +6,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use edtui::actions::{DeleteChar, InsertChar, LineBreak, ReplaceChar};
 use edtui::clipboard::{Clipboard, InternalClipboard};
+use edtui::events::{KeyEventRegister, KeyInput};
 use edtui::{EditorEventHandler, EditorMode, EditorState, Lines};
 
 use crate::cmd::Tools;
@@ -84,6 +86,14 @@ pub struct Found {
 struct FindInput {
     text: String,
     scroll: usize,
+}
+
+/// What a key typed in replace mode changed.
+enum Replaced {
+    Char(char),
+    /// The key added a character at the end of a line.
+    Added,
+    LineBreak,
 }
 
 /// The UI state of one PR record.
@@ -240,6 +250,11 @@ pub struct App {
     /// One clipboard shared by every editor.
     clipboard: Clipboard,
     pending_ctrl_w: bool,
+    /// Whether `r` waits for the new character.
+    pending_replace: bool,
+    /// The changes that Backspace reverts in replace mode. None when no editor is in replace mode.
+    /// edtui does not have a replace mode, so the editor is in insert mode while we handle the typed keys.
+    replacing: Option<Vec<Replaced>>,
     pending_bracket: Option<char>,
     queue: VecDeque<Action>,
     /// Whether an action from `queue` is running.
@@ -309,6 +324,8 @@ impl App {
             editor_events: EditorEventHandler::default(),
             clipboard,
             pending_ctrl_w: false,
+            pending_replace: false,
+            replacing: None,
             pending_bracket: None,
             queue: VecDeque::new(),
             running: false,
@@ -795,6 +812,11 @@ impl App {
             Event::Paste(text) if self.find_input.is_some() => {
                 self.find.push_str(&text.lines().next().unwrap_or_default().replace('\t', "    "));
                 self.find_first();
+            }
+            Event::Paste(text) if self.replacing.is_some() => {
+                for c in text.replace("\r\n", "\n").chars() {
+                    self.replace_next(c);
+                }
             }
             Event::Paste(text) => {
                 let focus = self.focus;
@@ -1294,7 +1316,23 @@ impl App {
             key
         };
 
+        if self.replacing.is_some() {
+            self.on_replace_key(key);
+            return;
+        }
         if mode == EditorMode::Normal {
+            if std::mem::take(&mut self.pending_replace) {
+                if let KeyCode::Char(c) = key.code
+                    && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    self.replace_char(c);
+                }
+                return;
+            }
+            if self.is_command_pending() {
+                self.send_to_editor(key);
+                return;
+            }
             if std::mem::take(&mut self.pending_ctrl_w) {
                 self.focus = match (focus, key.code) {
                     (_, KeyCode::Char('h')) => Focus::List,
@@ -1317,6 +1355,14 @@ impl App {
                 }
                 KeyCode::Char(':') => {
                     self.cmdline = Some(String::new());
+                    return;
+                }
+                KeyCode::Char('r') if key.modifiers.is_empty() => {
+                    self.pending_replace = true;
+                    return;
+                }
+                KeyCode::Char('R') => {
+                    self.start_replacing();
                     return;
                 }
                 KeyCode::Tab => {
@@ -1344,6 +1390,104 @@ impl App {
             return;
         }
         self.send_to_editor(key);
+    }
+
+    /// Whether the editor waits for the rest of a command, such as `d` or `f`.
+    fn is_command_pending(&self) -> bool {
+        // edtui does not expose this state, so we check if `i` still enters insert mode in a copy
+        let mut events = self.editor_events.clone();
+        let mut state = EditorState::default();
+        events.on_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &mut state);
+        state.mode != EditorMode::Insert
+    }
+
+    /// Replace the character under the cursor. We bind `r` to the replacement so that `.` can repeat it.
+    fn replace_char(&mut self, c: char) {
+        let key = KeyEventRegister::n(vec![KeyInput::new('r')]);
+        self.editor_events.key_handler.insert(key, ReplaceChar(c));
+        self.send_to_editor(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    }
+
+    pub fn is_replacing(&self) -> bool {
+        self.replacing.is_some()
+    }
+
+    fn start_replacing(&mut self) {
+        let Some(state) = self.focused_editor() else { return };
+        state.capture();
+        state.mode = EditorMode::Insert;
+        self.replacing = Some(Vec::new());
+    }
+
+    fn stop_replacing(&mut self) {
+        self.replacing = None;
+        if let Some(state) = self.focused_editor() {
+            state.mode = EditorMode::Normal;
+            state.cursor.col = state.cursor.col.saturating_sub(1);
+        }
+    }
+
+    /// Type a character over the character under the cursor.
+    fn replace_next(&mut self, c: char) {
+        let in_title = self.focus == Focus::Title;
+        let Some(state) = self.focused_editor() else { return };
+        let replaced = if c == '\n' {
+            if in_title {
+                return;
+            }
+            state.execute(LineBreak(1));
+            Replaced::LineBreak
+        } else if let Some(old) = state.lines.get_mut(state.cursor) {
+            let old = std::mem::replace(old, c);
+            state.cursor.col += 1;
+            Replaced::Char(old)
+        } else {
+            state.execute(InsertChar(c));
+            Replaced::Added
+        };
+        self.replacing.get_or_insert_default().push(replaced);
+    }
+
+    /// Revert the last change in replace mode. Without a change to revert, only move the cursor.
+    fn replace_back(&mut self) {
+        let last = self.replacing.as_mut().and_then(Vec::pop);
+        let Some(state) = self.focused_editor() else { return };
+        if let Some(Replaced::LineBreak) = last {
+            state.execute(DeleteChar(1));
+            return;
+        }
+        state.cursor.col = state.cursor.col.saturating_sub(1);
+        match last {
+            Some(Replaced::Char(old)) => {
+                if let Some(c) = state.lines.get_mut(state.cursor) {
+                    *c = old;
+                }
+            }
+            Some(Replaced::Added) => {
+                state.lines.remove(state.cursor);
+            }
+            Some(Replaced::LineBreak) | None => {}
+        }
+    }
+
+    fn on_replace_key(&mut self, key: KeyEvent) {
+        let modified = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => self.stop_replacing(),
+            KeyCode::Enter if self.focus == Focus::Title => {
+                self.stop_replacing();
+                self.focus = Focus::Body;
+            }
+            KeyCode::Enter => self.replace_next('\n'),
+            KeyCode::Tab => self.replace_next('\t'),
+            KeyCode::Backspace => self.replace_back(),
+            KeyCode::Char(c) if !modified => self.replace_next(c),
+            _ => {
+                // The other keys can move the cursor, so Backspace can no longer revert the changes
+                self.replacing = Some(Vec::new());
+                self.send_to_editor(key);
+            }
+        }
     }
 
     fn send_to_editor(&mut self, mut key: KeyEvent) {

@@ -320,8 +320,9 @@ fn remote_line(name: &str, rb: &RemoteBranch) -> Line<'static> {
     Line::styled(text, Style::new().fg(color))
 }
 
-fn mode_label(mode: EditorMode) -> Span<'static> {
+fn mode_label(mode: EditorMode, replacing: bool) -> Span<'static> {
     let (text, color) = match mode {
+        _ if replacing => ("REPLACE", Color::Red),
         EditorMode::Normal => ("NORMAL", Color::Blue),
         EditorMode::Insert => ("INSERT", Color::Green),
         EditorMode::Visual => ("VISUAL", Color::Magenta),
@@ -351,20 +352,21 @@ fn editor_view<'a>(
 fn draw_editor(f: &mut Frame, app: &mut App, area: Rect) {
     let idx = app.selected;
     let focus = app.focus;
+    let replacing = app.is_replacing();
     let [title_area, body_area] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
     let e = &mut app.entries[idx];
 
     let title_focused = focus == Focus::Title;
     let mut title_block = pane("Title", title_focused);
     if title_focused {
-        title_block = title_block.title(Line::from(mode_label(e.title.mode)).right_aligned());
+        title_block = title_block.title(Line::from(mode_label(e.title.mode, replacing)).right_aligned());
     }
     f.render_widget(editor_view(&mut e.title, title_block, title_focused, false), title_area);
 
     let body_focused = focus == Focus::Body;
     let mut body_block = pane("Body", body_focused);
     if body_focused {
-        body_block = body_block.title(Line::from(mode_label(e.body.mode)).right_aligned());
+        body_block = body_block.title(Line::from(mode_label(e.body.mode, replacing)).right_aligned());
     }
     f.render_widget(editor_view(&mut e.body, body_block, body_focused, true), body_area);
 }
@@ -464,11 +466,12 @@ Diff
 
 Editor (vim keys from edtui)
   i a o O A I     insert; Esc returns to normal mode
+  r, R            replace one character, or type over text until Esc
   v               visual mode; / searches
   hjkl w b e 0 $ gg G, dd yy p P x u ^r ciw di( . ...
   Esc in normal mode, or :q, returns to the list
   ^w h/j/k        move to the list, body, title or diff
-  Tab / S-Tab     cycle the panes
+  Tab / S-Tab     cycle the panes in normal mode
 
 Commands (type : anywhere)
   :w  :wq  :x  :q  :q!  :e! (revert this PR's edits)

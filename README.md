@@ -84,6 +84,12 @@ Press `?` in the program for the full list.
 
 *Editor*. The title and body editors use the vim keys of [edtui](https://github.com/preiter93/edtui): normal,
 insert, visual, and search modes, motions, `d`/`c`/`y` operators, text objects, undo/redo, and `.` repeat.
+gh-pr-maker adds `r` and `R`. In replace mode (`R`), Backspace restores the text that you typed over. `.` repeats `r`
+but not `R`.
+
+Tab types a tab in insert and replace modes, and only cycles the panes in normal mode. Tab or Esc in the middle of a
+command, such as after `d` or `f`, cancels the command.
+
 In normal mode:
 
 | Key | Action |

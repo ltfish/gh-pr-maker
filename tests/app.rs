@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use common::Fixture;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use edtui::EditorMode;
 use gh_pr_maker::app::{App, DiffSlot, Filter, FilterItem, Focus, Popup, editor_text};
 use gh_pr_maker::ops::RemoteState;
 use gh_pr_maker::schema::{OpenedPr, PrFile, PrRecord};
@@ -559,4 +560,85 @@ fn find_in_diff() {
     assert!(app.message.is_none());
     app.on_event(Event::Paste("needle\nmore".into()));
     assert_eq!((app.find.as_str(), app.entries[1].found.current), ("needle", Some(0)));
+}
+
+#[test]
+fn tab_only_leaves_the_editor_in_normal_mode() {
+    let fx = Fixture::new();
+    for cmd in ["i", "A", "cw", "R", "v", "/", "r", "d", "ci", "f", "g"] {
+        for tab in [KeyCode::Tab, KeyCode::BackTab] {
+            let mut app = start(&fx);
+            keys(&mut app, "e");
+            keys(&mut app, cmd);
+            press(&mut app, tab);
+            assert_eq!(app.focus, Focus::Body, "{tab:?} after {cmd}");
+        }
+    }
+
+    // Esc cancels a command in progress, and `f:` finds a colon
+    let mut app = start(&fx);
+    keys(&mut app, "ed\x1b");
+    assert_eq!((app.focus, app.entries[0].body.mode), (Focus::Body, EditorMode::Normal));
+    keys(&mut app, "ggOab:c\x1b0f:x");
+    assert!(app.cmdline.is_none());
+    assert_eq!(editor_text(&app.entries[0].body), "abc\nBody line 1\nline 2\n");
+
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus, Focus::List);
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.focus, Focus::Title);
+}
+
+#[test]
+fn replace_keys() {
+    let fx = Fixture::new();
+    let mut app = start(&fx);
+    let body = |a: &App| editor_text(&a.entries[0].body);
+
+    // `r` replaces one character, `.` repeats it, and `u` reverts it
+    keys(&mut app, "eggrX");
+    assert_eq!(body(&app), "Xody line 1\nline 2\n");
+    keys(&mut app, "ll.");
+    assert_eq!(body(&app), "XoXy line 1\nline 2\n");
+    keys(&mut app, "uu");
+    assert_eq!(body(&app), "Body line 1\nline 2\n");
+    keys(&mut app, "r\x1b");
+    assert_eq!((app.focus, body(&app).as_str()), (Focus::Body, "Body line 1\nline 2\n"));
+
+    // `R` types over the text and adds text at the end of the line
+    keys(&mut app, "gg0R");
+    assert!(app.is_replacing() && render(&mut app).contains("REPLACE"));
+    keys(&mut app, "abc");
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(body(&app), "abc\t line 1\nline 2\n");
+    keys(&mut app, "56789012");
+    assert_eq!(body(&app), "abc\t56789012\nline 2\n");
+    for _ in 0..10 {
+        press(&mut app, KeyCode::Backspace);
+    }
+    assert_eq!(body(&app), "abdy line 1\nline 2\n");
+    // Backspace joins the lines again after a line break
+    keys(&mut app, "\nz");
+    assert_eq!(body(&app), "ab\nzy line 1\nline 2\n");
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(body(&app), "abdy line 1\nline 2\n");
+    app.on_event(Event::Paste("XY".into()));
+    assert_eq!(body(&app), "abXY line 1\nline 2\n");
+    keys(&mut app, "\x1b");
+    assert!(!app.is_replacing());
+    assert_eq!((app.focus, app.entries[0].body.mode), (Focus::Body, EditorMode::Normal));
+    assert_eq!(app.entries[0].body.cursor.col, 3);
+
+    // `u` reverts everything typed in replace mode, and `R` works in an empty body
+    keys(&mut app, "ggddddddRQ\nW\x1b");
+    assert_eq!(body(&app), "Q\nW");
+    keys(&mut app, "ggRab\x1bu");
+    assert_eq!(body(&app), "Q\nW");
+
+    // Enter in the title moves on to the body
+    keys(&mut app, "\x1btRMix\n");
+    assert_eq!((app.focus, app.is_replacing()), (Focus::Body, false));
+    assert_eq!(editor_text(&app.entries[0].title), "Mix a");
 }
